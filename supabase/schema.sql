@@ -1,0 +1,207 @@
+-- 웹툰 링크 관리: Supabase SQL Editor에서 한 번 실행합니다.
+-- 테이블은 API에 노출되지 않는 private 스키마에 두고, 아래 wt_* 함수로만 접근합니다.
+-- PIN은 여기에 적지 않습니다. 설정 방법은 README를 보세요.
+
+create extension if not exists pgcrypto with schema extensions;
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
+
+create table if not exists private.wt_config (
+  id           int primary key check (id = 1),
+  pin_hash     text not null,
+  server_num   int not null default 571 check (server_num > 0),
+  fail_count   int not null default 0,
+  locked_until timestamptz
+);
+
+create table if not exists private.wt_works (
+  id         bigint generated always as identity primary key,
+  title      text not null check (char_length(title) between 1 and 200),
+  pattern    text not null check (pattern ~* '^https?://' and char_length(pattern) <= 1000),
+  last_read  int not null default 0 check (last_read >= 0),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists private.wt_sessions (
+  token_hash text primary key,
+  expires_at timestamptz not null
+);
+
+alter table private.wt_config   enable row level security;
+alter table private.wt_works    enable row level security;
+alter table private.wt_sessions enable row level security;
+
+-- ---------- 내부 함수 ----------
+
+-- PIN 확인. 5회 틀릴 때마다 15분, 30분, 1시간 ... 최대 24시간 잠급니다.
+-- 예외를 던지면 실패 횟수까지 롤백되므로 결과를 값으로 돌려줍니다.
+create or replace function private.wt_check_pin(p_pin text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  c private.wt_config;
+  n int;
+  until_ts timestamptz;
+begin
+  select * into c from private.wt_config where id = 1 for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'reason', 'setup');
+  end if;
+  if c.locked_until > now() then
+    return jsonb_build_object('ok', false, 'reason', 'locked', 'until', c.locked_until);
+  end if;
+  if c.pin_hash = extensions.crypt(p_pin, c.pin_hash) then
+    update private.wt_config set fail_count = 0, locked_until = null where id = 1;
+    return jsonb_build_object('ok', true);
+  end if;
+
+  n := c.fail_count + 1;
+  if n % 5 = 0 then
+    until_ts := now() + least(interval '15 minutes' * power(2, least(n / 5 - 1, 7)), interval '24 hours');
+  end if;
+  update private.wt_config set fail_count = n, locked_until = until_ts where id = 1;
+  if until_ts is not null then
+    return jsonb_build_object('ok', false, 'reason', 'locked', 'until', until_ts);
+  end if;
+  return jsonb_build_object('ok', false, 'reason', 'wrong', 'left', 5 - n % 5);
+end $$;
+
+create or replace function private.wt_token_hash(p_token text) returns text
+language sql immutable set search_path = '' as $$
+  select encode(extensions.digest(p_token, 'sha256'), 'hex')
+$$;
+
+create or replace function private.wt_session_ok(p_token text) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (
+    select 1 from private.wt_sessions
+    where token_hash = private.wt_token_hash(p_token) and expires_at > now()
+  )
+$$;
+
+create or replace function private.wt_state() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object(
+    'ok', true,
+    'serverNum', (select server_num from private.wt_config where id = 1),
+    'works', coalesce((
+      select jsonb_agg(jsonb_build_object(
+        'id', id, 'title', title, 'pattern', pattern,
+        'lastRead', last_read, 'updatedAt', updated_at) order by id)
+      from private.wt_works), '[]'::jsonb)
+  )
+$$;
+
+create or replace function private.wt_no_session() returns jsonb
+language sql immutable set search_path = '' as $$
+  select '{"ok": false, "reason": "session"}'::jsonb
+$$;
+
+-- ---------- 페이지가 호출하는 함수 ----------
+
+create or replace function public.wt_login(p_pin text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  r jsonb := private.wt_check_pin(p_pin);
+  t text;
+begin
+  if not (r->>'ok')::boolean then return r; end if;
+  delete from private.wt_sessions where expires_at <= now();
+  t := encode(extensions.gen_random_bytes(32), 'hex');
+  insert into private.wt_sessions values (private.wt_token_hash(t), now() + interval '12 hours');
+  return private.wt_state() || jsonb_build_object('token', t);
+end $$;
+
+create or replace function public.wt_logout(p_token text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  delete from private.wt_sessions where token_hash = private.wt_token_hash(p_token);
+  return '{"ok": true}'::jsonb;
+end $$;
+
+create or replace function public.wt_load(p_token text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  return private.wt_state();
+end $$;
+
+create or replace function public.wt_set_server(p_token text, p_num int) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  update private.wt_config set server_num = p_num where id = 1;
+  return private.wt_state();
+end $$;
+
+create or replace function public.wt_add_work(p_token text, p_title text, p_pattern text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  insert into private.wt_works (title, pattern) values (p_title, p_pattern);
+  return private.wt_state();
+end $$;
+
+create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  update private.wt_works set last_read = p_ep, updated_at = now() where id = p_id;
+  return private.wt_state();
+end $$;
+
+create or replace function public.wt_delete_work(p_token text, p_id bigint) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  delete from private.wt_works where id = p_id;
+  return private.wt_state();
+end $$;
+
+-- 현재 목록을 파일 내용으로 통째로 바꿉니다. 하나라도 잘못되면 전부 취소됩니다.
+create or replace function public.wt_import(p_token text, p_num int, p_works jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  delete from private.wt_works where true;
+  insert into private.wt_works (title, pattern, last_read)
+    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0)
+    from jsonb_array_elements(p_works) with ordinality as e(w, n) order by n;
+  update private.wt_config set server_num = p_num where id = 1;
+  return private.wt_state();
+end $$;
+
+-- PIN을 바꾸면 다른 기기의 접속은 모두 끊깁니다.
+create or replace function public.wt_change_pin(p_token text, p_old text, p_new text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare r jsonb;
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  if p_new is null or p_new !~ '^[0-9]{4}$' then
+    return '{"ok": false, "reason": "format"}'::jsonb;
+  end if;
+  r := private.wt_check_pin(p_old);
+  if not (r->>'ok')::boolean then return r; end if;
+  update private.wt_config
+    set pin_hash = extensions.crypt(p_new, extensions.gen_salt('bf', 10)) where id = 1;
+  delete from private.wt_sessions where token_hash <> private.wt_token_hash(p_token);
+  return private.wt_state();
+end $$;
+
+-- ---------- 권한 ----------
+revoke all on all tables in schema private from public, anon, authenticated;
+revoke all on all functions in schema private from public, anon, authenticated;
+
+do $$
+declare f regprocedure;
+begin
+  for f in select p.oid::regprocedure from pg_proc p
+           where p.pronamespace = 'public'::regnamespace
+             and p.proname in ('wt_login','wt_logout','wt_load','wt_set_server','wt_add_work',
+                               'wt_save_progress','wt_delete_work','wt_import','wt_change_pin')
+  loop
+    execute format('revoke all on function %s from public, authenticated', f);
+    execute format('grant execute on function %s to anon', f);
+  end loop;
+end $$;
+
+notify pgrst, 'reload schema';
