@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>웹툰 링크 관리</title>
+<style>
+  :root{
+    --bg:#f5f5f7; --card:#ffffff; --ink:#1a1a1a; --muted:#6b6b6b;
+    --line:#e2e2e2; --accent:#1a73e8; --accent2:#1e7e34; --warn:#d93025;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Malgun Gothic",Arial,sans-serif;
+    font-size:15px;line-height:1.5}
+  .wrap{max-width:720px;margin:0 auto;padding:24px 16px}
+  .top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:16px}
+  h1{font-size:20px;margin:0}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;
+    padding:16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+  .row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+  .field{flex:1;min-width:160px}
+  label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
+  input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
+    font-size:16px;background:#fff;color:var(--ink)}
+  input:focus,button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  .btn{display:inline-block;padding:9px 14px;border:1px solid transparent;border-radius:6px;font-size:14px;
+    font-weight:600;cursor:pointer;background:var(--accent);color:#fff;white-space:nowrap;text-decoration:none}
+  .btn:disabled{opacity:.5;cursor:default}
+  .btn.secondary{background:#fff;color:var(--ink);border-color:var(--line)}
+  .btn.green{background:var(--accent2)}
+  .btn.danger{background:#fff;color:var(--warn);border-color:var(--line)}
+  .btn.full{width:100%}
+  .hint{font-size:12px;color:var(--muted);margin-top:8px}
+  .empty{padding:24px;text-align:center;color:var(--muted);font-size:13px}
+  summary{cursor:pointer;font-weight:600}
+  details .row{margin-top:12px}
+
+  .work{padding:14px 0;border-bottom:1px solid var(--line)}
+  .work:first-child{padding-top:0}
+  .work:last-child{border-bottom:none;padding-bottom:0}
+  .workHead{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+  .workTitle{font-weight:700;overflow-wrap:anywhere}
+  .last{font-size:13px;color:var(--muted);white-space:nowrap}
+  .url{display:block;font-size:12px;color:var(--accent);overflow-wrap:anywhere;margin:4px 0 10px}
+  .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .mark{display:inline-flex;gap:6px}
+  .workActions input{width:84px}
+  .workActions .danger{margin-left:auto}
+
+  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);max-width:90vw;
+    background:#323232;color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;
+    opacity:0;pointer-events:none;transition:opacity .2s;z-index:200}
+  .toast.show{opacity:1}
+
+  .lockScreen{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;
+    justify-content:center;z-index:100;padding:24px}
+  .lockBox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:32px 28px;
+    width:100%;max-width:340px;box-shadow:0 8px 28px rgba(0,0,0,.12);text-align:center}
+  .lockBox h2{margin:0 0 6px;font-size:18px}
+  .lockBox p{margin:0 0 20px;color:var(--muted);font-size:13px}
+  #pin{text-align:center;font-size:26px;letter-spacing:14px;padding-left:24px;margin-bottom:14px}
+  .lockMsg{min-height:20px;font-size:13px;color:var(--warn);margin-top:12px}
+</style>
+</head>
+<body>
+
+<form id="lockScreen" class="lockScreen">
+  <div class="lockBox">
+    <h2>잠금 해제</h2>
+    <p>PIN 4자리를 넣어 주세요.</p>
+    <input id="pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="PIN 4자리">
+    <button id="unlockBtn" class="btn full">해제</button>
+    <div id="lockMsg" class="lockMsg" role="alert"></div>
+  </div>
+</form>
+
+<div class="wrap" id="app" hidden>
+  <div class="top">
+    <h1>웹툰 링크 관리</h1>
+    <button id="lockBtn" class="btn secondary">잠그기</button>
+  </div>
+
+  <div class="card" id="list"></div>
+
+  <form class="card" id="serverForm">
+    <div class="row">
+      <div class="field">
+        <label for="serverNum">현재 서버 번호</label>
+        <input id="serverNum" type="number" min="1" max="2147483647" required>
+      </div>
+      <button class="btn">번호 저장</button>
+    </div>
+    <div class="hint">도메인 숫자가 바뀌면 여기만 고치면 돼요. 모든 링크가 새 번호로 바뀝니다.</div>
+  </form>
+
+  <form class="card" id="addForm">
+    <div class="row">
+      <div class="field">
+        <label for="title">작품 제목</label>
+        <input id="title" maxlength="200" placeholder="예: 망자의 머리카락" required>
+      </div>
+      <div class="field">
+        <label for="pattern">주소 패턴</label>
+        <input id="pattern" maxlength="1000" placeholder="https://사이트{N}.com/webtoons/4229/{E}.html" required>
+      </div>
+      <button class="btn">등록</button>
+    </div>
+    <div class="hint">주소에서 서버 번호 자리는 <code>{N}</code>, 회차 자리는 <code>{E}</code>로 바꿔 넣어 주세요.</div>
+  </form>
+
+  <details class="card">
+    <summary>백업 · PIN 변경</summary>
+    <div class="row">
+      <button id="exportBtn" class="btn secondary">파일로 백업</button>
+      <button id="importBtn" class="btn secondary">백업 파일 가져오기</button>
+      <input id="importFile" type="file" accept=".json" hidden>
+    </div>
+    <div class="hint">예전 페이지에서 내보낸 파일도 가져올 수 있어요. 가져오면 현재 목록이 파일 내용으로 바뀝니다.</div>
+    <form id="pinForm" class="row">
+      <div class="field">
+        <label for="oldPin">현재 PIN</label>
+        <input id="oldPin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="newPin">새 PIN (숫자 4자리)</label>
+        <input id="newPin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required>
+      </div>
+      <button class="btn secondary">PIN 변경</button>
+    </form>
+  </details>
+</div>
+
+<div id="toast" class="toast" role="status"></div>
+
+<script src="config.js"></script>
+<script>
+(function(){
+  const TOKEN_KEY = 'webtoon_manager_token';
+  const $ = id => document.getElementById(id);
+  let token = sessionStorage.getItem(TOKEN_KEY);
+  let state = null;
+  let toastTimer;
+
+  function toast(msg){
+    $('toast').textContent = msg;
+    $('toast').classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(()=>$('toast').classList.remove('show'), 2500);
+  }
+
+  // ---- 서버 호출 ----
+  async function rpc(name, args){
+    const res = await fetch(`${WT_CONFIG.url}/rest/v1/rpc/${name}`, {
+      method: 'POST',
+      headers: { apikey: WT_CONFIG.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args)
+    });
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+
+  function reasonText(r){
+    if(r.reason === 'wrong') return `PIN이 맞지 않아요. ${r.left}번 더 틀리면 잠겨요.`;
+    if(r.reason === 'locked') return `여러 번 틀려서 잠겼어요. ${new Date(r.until).toLocaleString('ko-KR')} 이후에 다시 시도해 주세요.`;
+    if(r.reason === 'setup') return 'DB에 PIN이 아직 설정되지 않았어요.';
+    if(r.reason === 'format') return '새 PIN은 숫자 4자리여야 해요.';
+    return '처리하지 못했어요.';
+  }
+
+  // 로그인 이후의 모든 변경은 여기를 거칩니다. 성공하면 서버가 준 최신 목록으로 다시 그립니다.
+  async function act(name, args, okMsg){
+    try{
+      const r = await rpc(name, { p_token: token, ...args });
+      if(r.ok){
+        state = r;
+        render();
+        if(okMsg) toast(okMsg);
+        return true;
+      }
+      if(r.reason === 'session') showLock('접속 시간이 지났어요. PIN을 다시 넣어 주세요.');
+      else toast(reasonText(r));
+    }catch(e){
+      toast('저장 서버에 연결하지 못했어요. 변경은 저장되지 않았어요.');
+    }
+    return false;
+  }
+
+  // ---- 잠금 ----
+  function showLock(msg){
+    token = null;
+    state = null;
+    sessionStorage.removeItem(TOKEN_KEY);
+    $('app').hidden = true;
+    $('list').replaceChildren();
+    $('lockScreen').hidden = false;
+    $('lockMsg').textContent = msg || '';
+    $('pin').value = '';
+    $('pin').focus();
+  }
+  function showApp(){
+    $('lockScreen').hidden = true;
+    $('app').hidden = false;
+    render();
+  }
+
+  async function login(){
+    const pin = $('pin').value;
+    if($('unlockBtn').disabled) return;
+    if(!/^\d{4}$/.test(pin)){ $('lockMsg').textContent = '숫자 4자리를 넣어 주세요.'; return; }
+    $('unlockBtn').disabled = true;
+    $('lockMsg').textContent = '';
+    try{
+      const r = await rpc('wt_login', { p_pin: pin });
+      if(r.ok){
+        token = r.token;
+        sessionStorage.setItem(TOKEN_KEY, token);
+        state = r;
+        showApp();
+      }else{
+        $('lockMsg').textContent = reasonText(r);
+      }
+    }catch(e){
+      $('lockMsg').textContent = '저장 서버에 연결하지 못했어요.';
+    }
+    $('unlockBtn').disabled = false;
+    $('pin').value = '';
+    if(!state) $('pin').focus();
+  }
+  $('lockScreen').addEventListener('submit', e=>{ e.preventDefault(); login(); });
+  $('pin').addEventListener('input', ()=>{
+    $('pin').value = $('pin').value.replace(/\D/g, '');
+    if($('pin').value.length === 4) login();
+  });
+  $('lockBtn').addEventListener('click', ()=>{
+    rpc('wt_logout', { p_token: token }).catch(()=>{});
+    showLock();
+  });
+
+  // ---- 목록 ----
+  function makeLink(w, ep){
+    return w.pattern.replaceAll('{N}', state.serverNum).replaceAll('{E}', ep);
+  }
+  function el(tag, props, ...children){
+    const n = Object.assign(document.createElement(tag), props);
+    n.append(...children);
+    return n;
+  }
+  function link(w, ep, text, className){
+    return el('a', { href: makeLink(w, ep), target: '_blank', rel: 'noopener noreferrer', className, textContent: text });
+  }
+
+  function render(){
+    $('serverNum').value = state.serverNum;
+    if(state.works.length === 0){
+      $('list').replaceChildren(el('div', { className: 'empty', textContent: '등록한 작품이 없어요. 아래에서 첫 작품을 등록해 보세요.' }));
+      return;
+    }
+    $('list').replaceChildren(...state.works.map(w=>{
+      const next = w.lastRead + 1;
+      const hasEp = w.pattern.includes('{E}');
+      const input = el('input', { type: 'number', min: 1, max: 2147483646, value: next, required: true, ariaLabel: `${w.title} 본 회차` });
+      const actions = el('form', { className: 'workActions' });
+      if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
+      actions.append(link(w, next, hasEp ? `${next}화 보기` : '열기', 'btn'));
+      actions.append(el('span', { className: 'mark' }, input, el('button', { className: 'btn green', textContent: '화까지 봤음' })));
+      actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
+        if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
+      }}));
+      actions.addEventListener('submit', e=>{
+        e.preventDefault();
+        const ep = Number(input.value);
+        act('wt_save_progress', { p_id: w.id, p_ep: ep }, `${ep}화까지 본 걸로 저장했어요.`);
+      });
+      const last = w.lastRead
+        ? `${w.lastRead}화까지 봄 · ${new Date(w.updatedAt).toLocaleDateString('ko-KR')}`
+        : '아직 안 봄';
+      return el('div', { className: 'work' },
+        el('div', { className: 'workHead' },
+          el('span', { className: 'workTitle', textContent: w.title }),
+          el('span', { className: 'last', textContent: last })),
+        link(w, next, makeLink(w, next), 'url'),
+        actions);
+    }));
+  }
+
+  $('serverForm').addEventListener('submit', e=>{
+    e.preventDefault();
+    act('wt_set_server', { p_num: Number($('serverNum').value) }, '서버 번호를 저장했어요.');
+  });
+
+  $('addForm').addEventListener('submit', async e=>{
+    e.preventDefault();
+    const title = $('title').value.trim();
+    const pattern = $('pattern').value.trim();
+    if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
+    if(!/^https?:\/\//i.test(pattern)){ toast('주소는 http:// 또는 https://로 시작해야 해요.'); return; }
+    if(await act('wt_add_work', { p_title: title, p_pattern: pattern }, '작품을 등록했어요.')) $('addForm').reset();
+  });
+
+  // ---- 백업 / PIN 변경 ----
+  $('exportBtn').addEventListener('click', ()=>{
+    const data = { serverNum: state.serverNum, works: state.works.map(({ title, pattern, lastRead })=>({ title, pattern, lastRead })) };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    el('a', { href: url, download: 'webtoon-manager-data.json' }).click();
+    setTimeout(()=>URL.revokeObjectURL(url), 1000);
+  });
+
+  $('importBtn').addEventListener('click', ()=>$('importFile').click());
+  $('importFile').addEventListener('change', async ()=>{
+    const file = $('importFile').files[0];
+    if(!file) return;
+    let works, num;
+    try{
+      const data = JSON.parse(await file.text());
+      num = parseInt(data.serverNum, 10) || state.serverNum;
+      works = data.works.map(w=>({
+        title: String(w.title).trim(),
+        pattern: String(w.pattern).trim(),
+        lastRead: parseInt(w.lastRead, 10) || 0
+      }));
+    }catch(e){
+      toast('백업 파일 형식이 맞지 않아요.');
+      return;
+    }finally{
+      $('importFile').value = '';
+    }
+    const bad = works.find(w=>!w.title || !/^https?:\/\//i.test(w.pattern));
+    if(bad){ toast(`'${bad.title}'의 주소가 http:// 또는 https://로 시작하지 않아요.`); return; }
+    if(!confirm(`현재 작품 ${state.works.length}개를 지우고 파일의 ${works.length}개로 바꿀까요?`)) return;
+    act('wt_import', { p_num: num, p_works: works }, `${works.length}개 작품을 가져왔어요.`);
+  });
+
+  $('pinForm').addEventListener('submit', async e=>{
+    e.preventDefault();
+    await act('wt_change_pin', { p_old: $('oldPin').value, p_new: $('newPin').value }, 'PIN을 바꿨어요.');
+    $('pinForm').reset();
+  });
+
+  // 다른 기기에서 바꾼 내용을 화면으로 돌아올 때 반영합니다.
+  document.addEventListener('visibilitychange', ()=>{
+    if(!document.hidden && token && state && document.activeElement.tagName !== 'INPUT') act('wt_load', {});
+  });
+
+  // ---- 시작 ----
+  (async ()=>{
+    if(!token){ showLock(); return; }
+    try{
+      const r = await rpc('wt_load', { p_token: token });
+      if(r.ok){ state = r; showApp(); } else showLock();
+    }catch(e){
+      showLock('저장 서버에 연결하지 못했어요.');
+    }
+  })();
+})();
+</script>
+</body>
+</html>
