@@ -48,7 +48,8 @@
   .url{display:block;font-size:12px;color:var(--accent);overflow-wrap:anywhere;margin:4px 0 10px}
   .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .mark{display:inline-flex;gap:6px}
-  .workActions input{width:84px}
+  .mark input{width:84px}
+  .workActions .addr{flex:1 1 100%}
   .workActions .danger{margin-left:auto}
 
   .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);max-width:90vw;
@@ -104,12 +105,16 @@
         <input id="title" maxlength="200" placeholder="예: 망자의 머리카락" required>
       </div>
       <div class="field">
-        <label for="pattern">주소 패턴</label>
-        <input id="pattern" maxlength="1000" placeholder="https://사이트{N}.com/webtoons/4229/{E}.html" required>
+        <label for="pattern">본 화의 주소</label>
+        <input id="pattern" maxlength="900" placeholder="https://사이트570.com/webtoons/1/2.html" required>
+      </div>
+      <div class="field" style="flex:0 1 110px;min-width:110px">
+        <label for="newEp">본 회차 (선택)</label>
+        <input id="newEp" type="number" min="1" max="2147483646">
       </div>
       <button class="btn">등록</button>
     </div>
-    <div class="hint">주소에서 서버 번호 자리는 <code>{N}</code>, 회차 자리는 <code>{E}</code>로 바꿔 넣어 주세요.</div>
+    <div class="hint">주소창의 주소를 그대로 붙여넣으세요. 예전 서버 번호여도 현재 번호로 자동으로 바뀌어요.</div>
   </form>
 
   <details class="card">
@@ -241,8 +246,22 @@
   });
 
   // ---- 목록 ----
+  // blacktoon570.com처럼 도메인 끝에 붙은 3자리 이상 숫자를 서버 번호로 봅니다.
+  const SERVER_RE = /^(https?:\/\/[^\/?#:]*[a-z-])(\d{3,})(\.[a-z]+)(?=[\/?#:]|$)/i;
+  const toPattern = url => url.replace(SERVER_RE, '$1{N}$3');
+
+  // 붙여넣은 주소를 저장용으로 바꿉니다. 더 새로운 서버 번호면 현재 번호도 바꿀지 묻습니다.
+  async function readAddress(url){
+    if(!/^https?:\/\//i.test(url)){ toast('주소는 http:// 또는 https://로 시작해야 해요.'); return null; }
+    const m = url.match(SERVER_RE);
+    if(m && Number(m[2]) > state.serverNum && Number(m[2]) <= 2147483647
+      && confirm(`주소의 서버 번호가 ${m[2]}이에요. 현재 번호 ${state.serverNum}을(를) ${m[2]}(으)로 바꿀까요?`)
+      && !await act('wt_set_server', { p_num: Number(m[2]) })) return null;
+    return toPattern(url);
+  }
+
   function makeLink(w, ep){
-    return w.pattern.replaceAll('{N}', state.serverNum).replaceAll('{E}', ep);
+    return toPattern(w.pattern).replaceAll('{N}', state.serverNum).replaceAll('{E}', ep);
   }
   function el(tag, props, ...children){
     const n = Object.assign(document.createElement(tag), props);
@@ -262,22 +281,27 @@
     $('list').replaceChildren(...state.works.map(w=>{
       const next = w.lastRead + 1;
       const hasEp = w.pattern.includes('{E}');
-      const input = el('input', { type: 'number', min: 1, max: 2147483646, value: next, required: true, ariaLabel: `${w.title} 본 회차` });
+      const input = el('input', { type: 'number', min: 1, max: 2147483646, value: hasEp || w.lastRead ? next : '', required: hasEp, ariaLabel: `${w.title} 본 회차` });
+      const addr = el('input', { className: 'addr', maxLength: 900, placeholder: '새로 본 화의 주소 붙여넣기 (선택)', ariaLabel: `${w.title} 새로 본 화의 주소` });
       const actions = el('form', { className: 'workActions' });
       if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
-      actions.append(link(w, next, hasEp ? `${next}화 보기` : '열기', 'btn'));
-      actions.append(el('span', { className: 'mark' }, input, el('button', { className: 'btn green', textContent: '화까지 봤음' })));
+      actions.append(link(w, next, hasEp ? `${next}화 보기` : '저장한 화 열기', 'btn'));
+      actions.append(addr, el('span', { className: 'mark' }, input, el('button', { className: 'btn green', textContent: '화까지 봤음' })));
       actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
         if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
       }}));
-      actions.addEventListener('submit', e=>{
+      actions.addEventListener('submit', async e=>{
         e.preventDefault();
-        const ep = Number(input.value);
-        act('wt_save_progress', { p_id: w.id, p_ep: ep }, `${ep}화까지 본 걸로 저장했어요.`);
+        const ep = Number(input.value) || w.lastRead;
+        const url = addr.value.trim();
+        if(!ep && !url){ toast('본 회차나 주소를 넣어 주세요.'); return; }
+        const pattern = url ? await readAddress(url) : null;
+        if(url && !pattern) return;
+        act('wt_save_progress', { p_id: w.id, p_ep: ep, p_pattern: pattern }, ep ? `${ep}화까지 본 걸로 저장했어요.` : '주소를 저장했어요.');
       });
       const last = w.lastRead
         ? `${w.lastRead}화까지 봄 · ${new Date(w.updatedAt).toLocaleDateString('ko-KR')}`
-        : '아직 안 봄';
+        : (hasEp ? '아직 안 봄' : '회차 미입력');
       return el('div', { className: 'work' },
         el('div', { className: 'workHead' },
           el('span', { className: 'workTitle', textContent: w.title }),
@@ -295,10 +319,10 @@
   $('addForm').addEventListener('submit', async e=>{
     e.preventDefault();
     const title = $('title').value.trim();
-    const pattern = $('pattern').value.trim();
     if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
-    if(!/^https?:\/\//i.test(pattern)){ toast('주소는 http:// 또는 https://로 시작해야 해요.'); return; }
-    if(await act('wt_add_work', { p_title: title, p_pattern: pattern }, '작품을 등록했어요.')) $('addForm').reset();
+    const pattern = await readAddress($('pattern').value.trim());
+    if(!pattern) return;
+    if(await act('wt_add_work', { p_title: title, p_pattern: pattern, p_ep: Number($('newEp').value) || 0 }, '작품을 등록했어요.')) $('addForm').reset();
   });
 
   // ---- 백업 / PIN 변경 ----
