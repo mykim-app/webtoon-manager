@@ -27,6 +27,13 @@ create table if not exists private.wt_sessions (
   expires_at timestamptz not null
 );
 
+-- 휴대폰 공유 메뉴용 키. 회차 기록(wt_record)만 할 수 있습니다.
+create table if not exists private.wt_devices (
+  key_hash   text primary key,
+  created_at timestamptz not null default now()
+);
+
+alter table private.wt_devices  enable row level security;
 alter table private.wt_config   enable row level security;
 alter table private.wt_works    enable row level security;
 alter table private.wt_sessions enable row level security;
@@ -94,6 +101,15 @@ $$;
 create or replace function private.wt_no_session() returns jsonb
 language sql immutable set search_path = '' as $$
   select '{"ok": false, "reason": "session"}'::jsonb
+$$;
+
+-- 같은 작품인지 비교할 값: 서버 번호와 마지막 칸(화 번호)을 뺀 주소.
+create or replace function private.wt_work_key(p text) returns text
+language sql immutable set search_path = '' as $$
+  select substring(
+    regexp_replace(regexp_replace(p, '[?#].*$', ''),
+      '^(https?://[^/:]*[a-z-])([0-9]{3,}|\{N\})(\.[a-z]+)(?=[/:]|$)', '\1{N}\3', 'i')
+    from '^https?://(?:www\.|m\.)?([^/]+/.+/)[^/]*$')
 $$;
 
 -- ---------- 페이지가 호출하는 함수 ----------
@@ -174,7 +190,42 @@ begin
   return private.wt_state();
 end $$;
 
--- PIN을 바꾸면 다른 기기의 접속은 모두 끊깁니다.
+create or replace function public.wt_register_device(p_token text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare k text := encode(extensions.gen_random_bytes(32), 'hex');
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  insert into private.wt_devices (key_hash) values (private.wt_token_hash(k));
+  return jsonb_build_object('ok', true, 'key', k);
+end $$;
+
+-- 공유받은 주소로 등록된 작품을 찾아 마지막으로 본 화를 바꿉니다.
+-- 회차를 모르면 새 주소일 때만 이전 회차에 1을 더합니다.
+create or replace function public.wt_record(p_key text, p_pattern text, p_ep int default null, p_server int default null) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  w private.wt_works;
+  same boolean;
+  ep int;
+begin
+  if not exists (select 1 from private.wt_devices where key_hash = private.wt_token_hash(p_key)) then
+    return '{"ok": false, "reason": "device"}'::jsonb;
+  end if;
+  select * into w from private.wt_works
+    where private.wt_work_key(pattern) = private.wt_work_key(p_pattern)
+    order by updated_at desc limit 1 for update;
+  if not found then return '{"ok": false, "reason": "unregistered"}'::jsonb; end if;
+
+  same := regexp_replace(regexp_replace(w.pattern, '[?#].*$', ''), '^.*/', '')
+        = regexp_replace(regexp_replace(p_pattern, '[?#].*$', ''), '^.*/', '');
+  ep := coalesce(p_ep, case when same or w.last_read = 0 then w.last_read else w.last_read + 1 end);
+  update private.wt_works set last_read = ep, pattern = p_pattern, updated_at = now() where id = w.id;
+  update private.wt_config set server_num = p_server where id = 1 and p_server > server_num;
+  return jsonb_build_object('ok', true, 'title', w.title, 'ep', ep,
+    'guessed', p_ep is null and ep <> w.last_read);
+end $$;
+
+-- PIN을 바꾸면 다른 기기의 접속과 공유 저장용 키는 모두 끊깁니다.
 create or replace function public.wt_change_pin(p_token text, p_old text, p_new text) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare r jsonb;
@@ -188,6 +239,7 @@ begin
   update private.wt_config
     set pin_hash = extensions.crypt(p_new, extensions.gen_salt('bf', 10)) where id = 1;
   delete from private.wt_sessions where token_hash <> private.wt_token_hash(p_token);
+  delete from private.wt_devices where true;
   return private.wt_state();
 end $$;
 
@@ -201,7 +253,8 @@ begin
   for f in select p.oid::regprocedure from pg_proc p
            where p.pronamespace = 'public'::regnamespace
              and p.proname in ('wt_login','wt_logout','wt_load','wt_set_server','wt_add_work',
-                               'wt_save_progress','wt_delete_work','wt_import','wt_change_pin')
+                               'wt_save_progress','wt_delete_work','wt_import','wt_change_pin',
+                               'wt_register_device','wt_record')
   loop
     execute format('revoke all on function %s from public, authenticated', f);
     execute format('grant execute on function %s to anon', f);
