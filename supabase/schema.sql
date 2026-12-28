@@ -133,19 +133,23 @@ begin
   return private.wt_state();
 end $$;
 
-create or replace function public.wt_add_work(p_token text, p_title text, p_pattern text) returns jsonb
+drop function if exists public.wt_add_work(text, text, text);
+create or replace function public.wt_add_work(p_token text, p_title text, p_pattern text, p_ep int default 0) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
-  insert into private.wt_works (title, pattern) values (p_title, p_pattern);
+  insert into private.wt_works (title, pattern, last_read) values (p_title, p_pattern, p_ep);
   return private.wt_state();
 end $$;
 
-create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int) returns jsonb
+-- p_pattern을 주면 저장된 주소도 함께 바꿉니다.
+drop function if exists public.wt_save_progress(text, bigint, int);
+create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
-  update private.wt_works set last_read = p_ep, updated_at = now() where id = p_id;
+  update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern), updated_at = now()
+    where id = p_id;
   return private.wt_state();
 end $$;
 
