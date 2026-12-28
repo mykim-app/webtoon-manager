@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1a73e8">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
 <title>웹툰 링크 관리</title>
 <style>
   :root{
@@ -79,10 +82,31 @@
   </div>
 </form>
 
+<div id="shareScreen" class="lockScreen" hidden>
+  <div class="lockBox">
+    <h2 id="shareTitle"></h2>
+    <p id="shareMsg" role="status"></p>
+    <form id="shareForm" class="row" hidden>
+      <div class="field">
+        <label for="shareEp">회차가 다르면 고쳐 주세요</label>
+        <input id="shareEp" type="number" min="1" max="2147483646" required>
+      </div>
+      <button class="btn green">고치기</button>
+    </form>
+    <button id="shareRetry" class="btn full" style="margin-top:12px" hidden>다시 저장</button>
+    <button id="shareList" class="btn secondary full" style="margin-top:12px">목록 보기</button>
+  </div>
+</div>
+
 <div class="wrap" id="app" hidden>
   <div class="top">
     <h1>웹툰 링크 관리</h1>
     <button id="lockBtn" class="btn secondary">잠그기</button>
+  </div>
+
+  <div class="card" id="installCard" hidden>
+    <button id="installBtn" class="btn full">홈 화면에 설치</button>
+    <div class="hint">설치하면 웹툰을 보다가 Chrome의 공유 메뉴에서 바로 저장할 수 있어요.</div>
   </div>
 
   <div class="card" id="list"></div>
@@ -145,10 +169,13 @@
 <script>
 (function(){
   const TOKEN_KEY = 'webtoon_manager_token';
+  const DEVICE_KEY = 'webtoon_manager_device'; // 회차 기록만 할 수 있는 키. 목록은 볼 수 없습니다.
   const $ = id => document.getElementById(id);
   let token = sessionStorage.getItem(TOKEN_KEY);
   let state = null;
   let toastTimer;
+  let shared = readShare();  // 공유 메뉴로 받은 주소
+  let addShared = false;     // 등록 안 된 작품이라 등록 칸에 채워야 하는지
 
   function toast(msg){
     $('toast').textContent = msg;
@@ -200,6 +227,7 @@
     state = null;
     sessionStorage.removeItem(TOKEN_KEY);
     $('app').hidden = true;
+    $('shareScreen').hidden = true;
     $('list').replaceChildren();
     $('lockScreen').hidden = false;
     $('lockMsg').textContent = msg || '';
@@ -208,9 +236,85 @@
   }
   function showApp(){
     $('lockScreen').hidden = true;
+    $('shareScreen').hidden = true;
     $('app').hidden = false;
     render();
+    if(addShared){
+      $('pattern').value = shared.url;
+      $('newEp').value = shared.ep || '';
+      $('title').focus();
+      toast('등록되지 않은 작품이에요. 제목을 넣고 등록해 주세요.');
+      addShared = false;
+      shared = null;
+    }
   }
+
+  // 홈 화면에 설치한 앱에서만 기록용 키를 받아 둡니다.
+  async function registerDevice(){
+    if(localStorage.getItem(DEVICE_KEY)) return;
+    if(!shared && !matchMedia('(display-mode: standalone)').matches) return;
+    const r = await rpc('wt_register_device', { p_token: token });
+    if(r.ok) localStorage.setItem(DEVICE_KEY, r.key);
+  }
+
+  // ---- 공유 메뉴에서 저장 ----
+  // sw.js가 공유 내용을 # 뒤로 옮겨 줍니다. 아직 sw.js가 없으면 ? 뒤에 그대로 있습니다.
+  function readShare(){
+    const hash = location.hash.startsWith('#share?') ? location.hash.slice(7) : '';
+    const q = new URLSearchParams(hash || location.search);
+    const parts = ['url', 'text', 'title'].map(k=>q.get(k) || '');
+    if(!parts.some(Boolean)) return null;
+    history.replaceState(null, '', location.pathname);
+    const url = (parts.join(' ').match(/https?:\/\/\S+/i) || [''])[0];
+    const words = `${parts[2]} ${parts[1]}`.replace(/https?:\/\/\S+/gi, ' ');
+    const ep = words.match(/(\d{1,5})\s*[화회]/);
+    return { url, ep: ep ? Number(ep[1]) : null };
+  }
+
+  function showShare(title, msg){
+    $('lockScreen').hidden = true;
+    $('app').hidden = true;
+    $('shareScreen').hidden = false;
+    $('shareForm').hidden = true;
+    $('shareRetry').hidden = true;
+    $('shareTitle').textContent = title;
+    $('shareMsg').textContent = msg;
+  }
+
+  async function saveShared(){
+    if(!shared.url){ showShare('저장하지 못했어요', '공유한 내용에 주소가 없어요. 웹툰 화면에서 공유해 주세요.'); return; }
+    showShare('저장하는 중…', '');
+    try{
+      if(token) await registerDevice();
+      const key = localStorage.getItem(DEVICE_KEY);
+      if(!key){ showLock('이 휴대폰은 처음이에요. PIN을 한 번 넣으면 바로 저장돼요.'); return; }
+      const m = shared.url.match(SERVER_RE);
+      const r = await rpc('wt_record', { p_key: key, p_pattern: toPattern(shared.url), p_ep: shared.ep,
+        p_server: m && Number(m[2]) <= 2147483647 ? Number(m[2]) : null });
+      if(r.ok){
+        const guess = r.guessed ? ' 화면에서 회차를 찾지 못해 이전 회차에 1을 더했어요.' : '';
+        showShare(r.title, r.ep ? `${r.ep}화까지 본 걸로 저장했어요.${guess}` : '주소를 저장했어요. 회차를 넣어 주세요.');
+        $('shareEp').value = r.ep || '';
+        $('shareForm').hidden = false;
+      }else if(r.reason === 'device'){
+        localStorage.removeItem(DEVICE_KEY);
+        showLock('PIN을 한 번 넣으면 바로 저장돼요.');
+      }else{
+        addShared = true;
+        openList('등록되지 않은 작품이에요. PIN을 넣으면 등록할 수 있어요.');
+      }
+    }catch(e){
+      showShare('저장하지 못했어요', '저장 서버에 연결하지 못했어요.');
+      $('shareRetry').hidden = false;
+    }
+  }
+  $('shareForm').addEventListener('submit', e=>{
+    e.preventDefault();
+    shared.ep = Number($('shareEp').value);
+    saveShared();
+  });
+  $('shareRetry').addEventListener('click', saveShared);
+  $('shareList').addEventListener('click', ()=>{ shared = null; openList(); });
 
   async function login(){
     const pin = $('pin').value;
@@ -224,7 +328,11 @@
         token = r.token;
         sessionStorage.setItem(TOKEN_KEY, token);
         state = r;
-        showApp();
+        if(shared && !addShared) await saveShared();
+        else{
+          showApp();
+          registerDevice().catch(()=>{});
+        }
       }else{
         $('lockMsg').textContent = reasonText(r);
       }
@@ -360,7 +468,10 @@
 
   $('pinForm').addEventListener('submit', async e=>{
     e.preventDefault();
-    await act('wt_change_pin', { p_old: $('oldPin').value, p_new: $('newPin').value }, 'PIN을 바꿨어요.');
+    if(await act('wt_change_pin', { p_old: $('oldPin').value, p_new: $('newPin').value }, 'PIN을 바꿨어요.')){
+      localStorage.removeItem(DEVICE_KEY);
+      registerDevice().catch(()=>{});
+    }
     $('pinForm').reset();
   });
 
@@ -369,16 +480,28 @@
     if(!document.hidden && token && state && document.activeElement.tagName !== 'INPUT') act('wt_load', {});
   });
 
+  // ---- 홈 화면 설치 (Android Chrome) ----
+  let installEvent;
+  addEventListener('beforeinstallprompt', e=>{
+    if(!/Android/i.test(navigator.userAgent)) return;
+    e.preventDefault();
+    installEvent = e;
+    $('installCard').hidden = false;
+  });
+  $('installBtn').addEventListener('click', ()=>{ installEvent.prompt(); $('installCard').hidden = true; });
+  if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+
   // ---- 시작 ----
-  (async ()=>{
-    if(!token){ showLock(); return; }
+  async function openList(lockMsg){
+    if(!token){ showLock(lockMsg); return; }
     try{
       const r = await rpc('wt_load', { p_token: token });
-      if(r.ok){ state = r; showApp(); } else showLock();
+      if(r.ok){ state = r; showApp(); registerDevice().catch(()=>{}); } else showLock(lockMsg);
     }catch(e){
       showLock('저장 서버에 연결하지 못했어요.');
     }
-  })();
+  }
+  if(shared) saveShared(); else openList();
 })();
 </script>
 </body>
