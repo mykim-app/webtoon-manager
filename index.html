@@ -55,6 +55,7 @@
   .date{font-size:13px;color:#555;margin-bottom:8px}
   .badge{display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;font-size:12px;font-weight:700;vertical-align:1px}
   .badge.naver{background:#007a33;color:#fff}
+  .badge.kakao{background:#fee500;color:#1a1a1a}
   .badge.dup{background:#b3261e;color:#fff}
   .notice{padding:10px 8px 10px 0;border-bottom:1px solid var(--line);font-size:13px;color:#b3261e}
   .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -450,9 +451,10 @@
   }
   const sameWork = (a, b) => titleKey(a.title) === titleKey(b.title) || (urlKey(a.pattern) !== null && urlKey(a.pattern) === urlKey(b.pattern));
 
-  // 아직 확인하지 않은 작품이 네이버 웹툰인지 DB 서버가 하나씩 검색해 표시합니다.
+  // 아직 확인하지 않은 작품의 연재처를 DB 서버가 하나씩 검색해 표시합니다.
+  const SITES = { naver: '네이버', kakao: '카카오' };
   let marking = false;
-  async function markNaver(){
+  async function markSites(){
     if(marking) return;
     marking = true;
     let changed = false;
@@ -520,7 +522,7 @@
       const progress = w.lastRead ? `${w.lastRead}화` : (hasEp ? '아직 안 봄' : '회차 미입력');
       const open = link(w, next, '', 'open');
       const title = el('span', { className: 'workTitle' }, w.title);
-      if(w.site) title.prepend(el('span', { className: 'badge naver', textContent: '네이버' }));
+      if(w.site) title.prepend(el('span', { className: `badge ${w.site}`, textContent: SITES[w.site] }));
       if(dups.includes(w)) title.prepend(el('span', { className: 'badge dup', textContent: '중복' }));
       open.append(title,
         el('span', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }));
@@ -531,7 +533,7 @@
       return el('div', { className: 'work' }, el('div', { className: 'workRow' }, open, more), edit);
     }));
     if(dups.length) $('list').prepend(el('div', { className: 'notice', textContent: `중복된 작품이 있어요: ${dups.map(w=>w.title).join(', ')}. 필요 없는 쪽은 ⋮에서 삭제하세요.` }));
-    markNaver();
+    markSites();
   }
 
   $('serverForm').addEventListener('submit', e=>{
