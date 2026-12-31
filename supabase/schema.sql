@@ -22,6 +22,8 @@ create table if not exists private.wt_works (
   last_read  int not null default 0 check (last_read >= 0),
   updated_at timestamptz not null default now()
 );
+-- 원래 연재처 표시: 네이버 웹툰, 카카오웹툰, 없음('')
+alter table private.wt_works add column if not exists site text not null default '' check (site in ('', 'naver', 'kakao'));
 
 create table if not exists private.wt_sessions (
   token_hash text primary key,
@@ -93,7 +95,7 @@ language sql stable security definer set search_path = '' as $$
     'serverNum', (select server_num from private.wt_config where id = 1),
     'works', coalesce((
       select jsonb_agg(jsonb_build_object(
-        'id', id, 'title', title, 'pattern', pattern,
+        'id', id, 'title', title, 'pattern', pattern, 'site', site,
         'lastRead', last_read, 'updatedAt', updated_at) order by id)
       from private.wt_works), '[]'::jsonb)
   )
@@ -161,13 +163,17 @@ begin
   return private.wt_state();
 end $$;
 
--- p_pattern을 주면 저장된 주소도 함께 바꿉니다.
+-- 비워 둔(null) 제목, 연재처, 주소는 그대로 둡니다.
+-- 회차가 늘거나 주소가 바뀔 때만 기록한 시각을 바꿉니다. 오타를 고쳐도 목록 순서는 그대로입니다.
 drop function if exists public.wt_save_progress(text, bigint, int);
-create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null) returns jsonb
+drop function if exists public.wt_save_progress(text, bigint, int, text);
+create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null, p_title text default null, p_site text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
-  update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern), updated_at = now()
+  update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern),
+      title = coalesce(p_title, title), site = coalesce(p_site, site),
+      updated_at = case when p_ep > last_read or p_pattern <> pattern then now() else updated_at end
     where id = p_id;
   return private.wt_state();
 end $$;
@@ -186,8 +192,8 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   delete from private.wt_works where true;
-  insert into private.wt_works (title, pattern, last_read)
-    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0)
+  insert into private.wt_works (title, pattern, last_read, site)
+    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0), coalesce(w->>'site', '')
     from jsonb_array_elements(p_works) with ordinality as e(w, n) order by n;
   update private.wt_config set server_num = p_num where id = 1;
   return private.wt_state();
