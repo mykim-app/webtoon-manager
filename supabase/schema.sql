@@ -108,13 +108,13 @@ language sql immutable set search_path = '' as $$
   select '{"ok": false, "reason": "session"}'::jsonb
 $$;
 
--- 같은 작품인지 비교할 값: 서버 번호와 마지막 칸(화 번호)을 뺀 주소.
+-- 같은 작품인지 비교할 값: 서버 번호와 마지막 칸(화 번호)을 뺀 주소. 002.처럼 도메인 앞에 붙은 번호도 뺍니다.
 create or replace function private.wt_work_key(p text) returns text
 language sql immutable set search_path = '' as $$
   select substring(
     regexp_replace(regexp_replace(p, '[?#].*$', ''),
       '^(https?://[^/:]*[a-z-])([0-9]{3,}|\{N\})(\.[a-z]+)(?=[/:]|$)', '\1{N}\3', 'i')
-    from '^https?://(?:www\.|m\.)?([^/]+/.+/)[^/]*$')
+    from '^https?://(?:www\.|m\.|[0-9]+\.)?([^/]+/.+/)[^/]*$')
 $$;
 
 -- 제목 비교용: 띄어쓰기, 문장부호, 대소문자를 무시합니다.

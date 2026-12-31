@@ -443,10 +443,11 @@
   }
 
   // 같은 작품인지: 띄어쓰기·문장부호를 뺀 제목이 같거나, 마지막 칸(화 번호)을 뺀 주소가 같으면 중복입니다.
+  // 002.blacktoon573.com처럼 도메인 앞에 붙은 번호도 빼고 비교합니다.
   // 주소에 작품 번호가 없는 사이트는 제목으로만 비교합니다.
   const titleKey = t => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') || t;
   function urlKey(pattern){
-    const m = toPattern(pattern).replace(/[?#].*$/, '').match(/^https?:\/\/(?:www\.|m\.)?([^\/]+)(\/.+\/)[^\/]*$/i);
+    const m = toPattern(pattern).replace(/[?#].*$/, '').match(/^https?:\/\/(?:www\.|m\.|\d+\.)?([^\/]+)(\/.+\/)[^\/]*$/i);
     return m && /\d/.test(m[2]) ? m[1].toLowerCase() + m[2] : null;
   }
   const sameWork = (a, b) => titleKey(a.title) === titleKey(b.title) || (urlKey(a.pattern) !== null && urlKey(a.pattern) === urlKey(b.pattern));
