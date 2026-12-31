@@ -27,9 +27,9 @@
   .row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
   .field{flex:1;min-width:160px}
   label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
-  input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
+  input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
     font-size:16px;background:#fff;color:var(--ink)}
-  input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  input:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   .btn{display:inline-block;padding:9px 14px;border:1px solid transparent;border-radius:6px;font-size:14px;
     font-weight:600;cursor:pointer;background:var(--accent);color:#fff;white-space:nowrap;text-decoration:none}
   .btn:disabled{opacity:.5;cursor:default}
@@ -55,7 +55,8 @@
   .date{font-size:13px;color:#555;margin-bottom:8px}
   .badge{display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;font-size:12px;font-weight:700;vertical-align:1px}
   .badge.naver{background:#007a33;color:#fff}
-  .badge.kakao{background:#fee500;color:#1a1a1a}
+  .badge.dup{background:#b3261e;color:#fff}
+  .notice{padding:10px 8px 10px 0;border-bottom:1px solid var(--line);font-size:13px;color:#b3261e}
   .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .workActions label{flex:1 1 40%;margin:0}
   .workActions .wide{flex-basis:100%}
@@ -440,24 +441,47 @@
     return el('a', { href: makeLink(w, ep), target: '_blank', rel: 'noopener noreferrer', className, textContent: text });
   }
 
-  const SITES = { naver: '네이버', kakao: '카카오' };
+  // 같은 작품인지: 띄어쓰기·문장부호를 뺀 제목이 같거나, 마지막 칸(화 번호)을 뺀 주소가 같으면 중복입니다.
+  // 주소에 작품 번호가 없는 사이트는 제목으로만 비교합니다.
+  const titleKey = t => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '') || t;
+  function urlKey(pattern){
+    const m = toPattern(pattern).replace(/[?#].*$/, '').match(/^https?:\/\/(?:www\.|m\.)?([^\/]+)(\/.+\/)[^\/]*$/i);
+    return m && /\d/.test(m[2]) ? m[1].toLowerCase() + m[2] : null;
+  }
+  const sameWork = (a, b) => titleKey(a.title) === titleKey(b.title) || (urlKey(a.pattern) !== null && urlKey(a.pattern) === urlKey(b.pattern));
+
+  // 아직 확인하지 않은 작품이 네이버 웹툰인지 DB 서버가 하나씩 검색해 표시합니다.
+  let marking = false;
+  async function markNaver(){
+    if(marking) return;
+    marking = true;
+    let changed = false;
+    try{
+      for(let w; w = state && state.works.find(w=>w.site === null);){
+        const r = await rpc('wt_mark', { p_token: token, p_id: w.id });
+        if(!r.ok || r.site === null) break;
+        const now = state && state.works.find(x=>x.id === w.id && x.title === w.title);
+        if(now){ now.site = r.site; changed = changed || !!r.site; }
+      }
+    }catch(e){}
+    marking = false;
+    if(changed && state && !openId) render();
+  }
 
   function render(){
-    $('serverNum').value = state.serverNum;
+    if(document.activeElement !== $('serverNum')) $('serverNum').value = state.serverNum;
     if(state.works.length === 0){
       $('list').replaceChildren(el('div', { className: 'empty', textContent: '등록한 작품이 없어요. 아래에서 첫 작품을 등록해 보세요.' }));
       return;
     }
     // 오래전에 본 작품이 위로, 방금 기록한 작품이 맨 아래로 갑니다.
     state.works.sort((a, b)=>new Date(a.updatedAt) - new Date(b.updatedAt) || a.id - b.id);
+    const dups = state.works.filter(w=>state.works.some(x=>x !== w && sameWork(x, w)));
     $('list').replaceChildren(...state.works.map(w=>{
       const next = w.lastRead + 1;
       const hasEp = w.pattern.includes('{E}');
       let typed = false;
       const name = el('input', { maxLength: 200, value: w.title, required: true });
-      const site = el('select', {}, el('option', { value: '', textContent: '없음' }),
-        ...Object.entries(SITES).map(([value, textContent])=>el('option', { value, textContent })));
-      site.value = w.site;
       const input = el('input', { oninput: ()=>{ typed = true; }, type: 'number', min: 1, max: 2147483646, value: w.lastRead || '' });
       const addr = el('input', { maxLength: 900, placeholder: '바꿀 때만 붙여넣기' });
       addr.addEventListener('input', async ()=>{
@@ -467,7 +491,7 @@
       });
       const actions = el('form', { className: 'workActions' });
       if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
-      actions.append(el('label', { className: 'wide' }, '제목', name), el('label', {}, '마크', site), el('label', {}, '본 회차', input),
+      actions.append(el('label', { className: 'wide' }, '제목', name), el('label', {}, '본 회차', input),
         el('label', { className: 'wide' }, '본 화의 주소', addr), el('button', { className: 'btn green', textContent: '저장' }));
       actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
         if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
@@ -487,7 +511,7 @@
           }
           input.value = ep;
         }
-        const args = { p_id: w.id, p_ep: Number(input.value) || 0, p_title: title, p_site: site.value };
+        const args = { p_id: w.id, p_ep: Number(input.value) || 0, p_title: title };
         args.p_pattern = url ? await readAddress(url) : null;
         if(url && !args.p_pattern) return;
         openId = null;
@@ -496,14 +520,18 @@
       const progress = w.lastRead ? `${w.lastRead}화` : (hasEp ? '아직 안 봄' : '회차 미입력');
       const open = link(w, next, '', 'open');
       const title = el('span', { className: 'workTitle' }, w.title);
-      if(w.site) title.prepend(el('span', { className: `badge ${w.site}`, textContent: SITES[w.site] }));
+      if(w.site) title.prepend(el('span', { className: 'badge naver', textContent: '네이버' }));
+      if(dups.includes(w)) title.prepend(el('span', { className: 'badge dup', textContent: '중복' }));
       open.append(title,
         el('span', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }));
       const edit = el('div', { className: 'edit', hidden: openId !== w.id },
         el('div', { className: 'date', textContent: `${new Date(w.updatedAt).toLocaleDateString('ko-KR')} 기록` }), actions);
       const more = el('button', { type: 'button', className: 'more', textContent: '⋮', ariaLabel: `${w.title} 고치기 · 삭제`, ariaExpanded: String(!edit.hidden),
         onclick: ()=>{ openId = openId === w.id ? null : w.id; render(); } });
-      return el('div', { className: 'work' }, el('div', { className: 'workRow' }, open, more), edit);    }));
+      return el('div', { className: 'work' }, el('div', { className: 'workRow' }, open, more), edit);
+    }));
+    if(dups.length) $('list').prepend(el('div', { className: 'notice', textContent: `중복된 작품이 있어요: ${dups.map(w=>w.title).join(', ')}. 필요 없는 쪽은 ⋮에서 삭제하세요.` }));
+    markNaver();
   }
 
   $('serverForm').addEventListener('submit', e=>{
@@ -533,12 +561,14 @@
     if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
     const pattern = await readAddress($('pattern').value.trim());
     if(!pattern) return;
+    const dup = state.works.find(w=>sameWork(w, { title, pattern }));
+    if(dup && !confirm(`'${dup.title}'(${dup.lastRead || 0}화까지 봄)이(가) 이미 있어요. 그래도 따로 등록할까요?`)) return;
     if(await act('wt_add_work', { p_title: title, p_pattern: pattern, p_ep: Number($('newEp').value) || 0 }, '작품을 등록했어요.')) $('addForm').reset();
   });
 
   // ---- 백업 / PIN 변경 ----
   $('exportBtn').addEventListener('click', ()=>{
-    const data = { serverNum: state.serverNum, works: state.works.map(({ title, pattern, lastRead, site })=>({ title, pattern, lastRead, site })) };
+    const data = { serverNum: state.serverNum, works: state.works.map(({ title, pattern, lastRead })=>({ title, pattern, lastRead })) };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     el('a', { href: url, download: 'webtoon-manager-data.json' }).click();
     setTimeout(()=>URL.revokeObjectURL(url), 1000);
@@ -555,8 +585,7 @@
       works = data.works.map(w=>({
         title: String(w.title).trim(),
         pattern: String(w.pattern).trim(),
-        lastRead: parseInt(w.lastRead, 10) || 0,
-        site: Object.hasOwn(SITES, w.site) ? w.site : ''
+        lastRead: parseInt(w.lastRead, 10) || 0
       }));
     }catch(e){
       toast('백업 파일 형식이 맞지 않아요.');
