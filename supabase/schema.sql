@@ -22,8 +22,10 @@ create table if not exists private.wt_works (
   last_read  int not null default 0 check (last_read >= 0),
   updated_at timestamptz not null default now()
 );
--- 네이버 웹툰 여부: null = 아직 확인 안 함, '' = 네이버에 없음. wt_mark가 채웁니다.
-alter table private.wt_works add column if not exists site text check (site in ('', 'naver'));
+-- 연재처 마크: null = 아직 확인 안 함, '' = 못 찾음. wt_mark가 채웁니다.
+alter table private.wt_works add column if not exists site text;
+alter table private.wt_works drop constraint if exists wt_works_site_check;
+alter table private.wt_works add constraint wt_works_site_check check (site in ('', 'naver', 'kakao'));
 
 create table if not exists private.wt_sessions (
   token_hash text primary key,
@@ -120,6 +122,36 @@ create or replace function private.wt_title_key(p text) returns text
 language sql immutable set search_path = '' as $$
   select coalesce(nullif(regexp_replace(lower(p), '[^[:alnum:]]', '', 'g'), ''), p)
 $$;
+
+-- 제목이 같은 작품을 네이버 웹툰, 카카오페이지 순서로 찾습니다. 못 찾으면 '', 검색에 실패하면 null.
+-- 카카오는 공식 다음 검색 API를 씁니다. Vault에 kakao_rest_key가 없으면 건너뜁니다.
+create or replace function private.wt_find_site(p_title text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare h extensions.http_response; k text;
+begin
+  perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '3500');
+  h := extensions.http_get('https://comic.naver.com/api/search/all?keyword=' || extensions.urlencode(p_title));
+  if h.status <> 200 or not h.content::jsonb ? 'searchWebtoonResult' then return null; end if;
+  if exists (
+    select 1 from jsonb_array_elements(h.content::jsonb->'searchWebtoonResult'->'searchViewList') e
+    where private.wt_title_key(e->>'titleName') = private.wt_title_key(p_title)
+  ) then return 'naver'; end if;
+
+  select decrypted_secret into k from vault.decrypted_secrets where name = 'kakao_rest_key';
+  if k is null then return ''; end if;
+  h := extensions.http(('GET',
+    'https://dapi.kakao.com/v2/search/web?size=50&query=' || extensions.urlencode('site:page.kakao.com/content ' || p_title),
+    array[extensions.http_header('Authorization', 'KakaoAK ' || k)], null, null)::extensions.http_request);
+  if h.status <> 200 then return null; end if;
+  if exists (
+    select 1 from jsonb_array_elements(h.content::jsonb->'documents') e
+    where e->>'url' ~ '^https?://page[.]kakao[.]com/(content|home)/'
+      and private.wt_title_key(regexp_replace(regexp_replace(e->>'title', '<[^>]*>', '', 'g'), ' - 웹툰.*$| [|] 카카오.*$', ''))
+        = private.wt_title_key(p_title)
+  ) then return 'kakao'; end if;
+  return '';
+exception when others then return null;
+end $$;
 
 -- ---------- 페이지가 호출하는 함수 ----------
 
@@ -237,28 +269,17 @@ begin
   return jsonb_build_object('ok', true, 'title', left(t, 500));
 end $$;
 
--- 작품 제목을 네이버 웹툰에서 검색해, 제목이 같은 작품이 있으면 네이버로 표시합니다.
--- 검색에 실패하면 null로 남아 다음에 다시 확인합니다.
+-- 작품의 연재처 마크를 확인해 저장합니다. 검색에 실패하면 null로 남아 다음에 다시 확인합니다.
 create or replace function public.wt_mark(p_token text, p_id bigint) returns jsonb
 language plpgsql security definer set search_path = '' set statement_timeout = '8s' as $$
 declare t text; s text;
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   select title into t from private.wt_works where id = p_id;
-  begin
-    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '5000');
-    select case when exists (
-        select 1 from jsonb_array_elements(r.content::jsonb->'searchWebtoonResult'->'searchViewList') e
-        where private.wt_title_key(e->>'titleName') = private.wt_title_key(t)
-      ) then 'naver' else '' end into s
-      from extensions.http_get('https://comic.naver.com/api/search/all?keyword=' || extensions.urlencode(t)) r
-      where r.status = 200 and r.content::jsonb ? 'searchWebtoonResult';
-  exception when others then s := null;
-  end;
+  s := private.wt_find_site(t);
   update private.wt_works set site = s where id = p_id and title = t;
   return jsonb_build_object('ok', true, 'site', s);
 end $$;
-
 -- 공유받은 주소로 등록된 작품을 찾아 마지막으로 본 화를 바꿉니다.
 -- 회차를 모르면 새 주소일 때만 이전 회차에 1을 더합니다.
 -- 등록되지 않은 작품은 제목(p_title)을 알 때 새로 등록합니다.
