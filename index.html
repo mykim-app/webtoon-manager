@@ -27,9 +27,9 @@
   .row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
   .field{flex:1;min-width:160px}
   label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
-  input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
+  input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
     font-size:16px;background:#fff;color:var(--ink)}
-  input:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   .btn{display:inline-block;padding:9px 14px;border:1px solid transparent;border-radius:6px;font-size:14px;
     font-weight:600;cursor:pointer;background:var(--accent);color:#fff;white-space:nowrap;text-decoration:none}
   .btn:disabled{opacity:.5;cursor:default}
@@ -52,10 +52,13 @@
   .progress.none{font-size:14px;color:#8a4b00}
   .more{width:44px;height:48px;border:0;border-radius:6px;background:none;color:var(--muted);font-size:20px;cursor:pointer}
   .edit{padding:2px 8px 14px 0}
-  .date{font-size:13px;color:#555;margin-bottom:8px}  .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  .mark{display:inline-flex;gap:6px}
-  .mark input{width:92px;font-size:18px;font-weight:700}
-  .workActions .addr{flex:1 1 100%}
+  .date{font-size:13px;color:#555;margin-bottom:8px}
+  .badge{display:inline-block;margin-right:6px;padding:1px 6px;border-radius:4px;font-size:12px;font-weight:700;vertical-align:1px}
+  .badge.naver{background:#007a33;color:#fff}
+  .badge.kakao{background:#fee500;color:#1a1a1a}
+  .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .workActions label{flex:1 1 40%;margin:0}
+  .workActions .wide{flex-basis:100%}
   .workActions .danger{margin-left:auto}
 
   .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);max-width:90vw;
@@ -437,6 +440,8 @@
     return el('a', { href: makeLink(w, ep), target: '_blank', rel: 'noopener noreferrer', className, textContent: text });
   }
 
+  const SITES = { naver: '네이버', kakao: '카카오' };
+
   function render(){
     $('serverNum').value = state.serverNum;
     if(state.works.length === 0){
@@ -449,8 +454,12 @@
       const next = w.lastRead + 1;
       const hasEp = w.pattern.includes('{E}');
       let typed = false;
-      const input = el('input', { oninput: ()=>{ typed = true; }, type: 'number', min: 1, max: 2147483646, value: hasEp || w.lastRead ? next : '', required: hasEp, ariaLabel: `${w.title} 본 회차` });
-      const addr = el('input', { className: 'addr', maxLength: 900, placeholder: '새로 본 화의 주소 붙여넣기 (선택)', ariaLabel: `${w.title} 새로 본 화의 주소` });
+      const name = el('input', { maxLength: 200, value: w.title, required: true });
+      const site = el('select', {}, el('option', { value: '', textContent: '없음' }),
+        ...Object.entries(SITES).map(([value, textContent])=>el('option', { value, textContent })));
+      site.value = w.site;
+      const input = el('input', { oninput: ()=>{ typed = true; }, type: 'number', min: 1, max: 2147483646, value: w.lastRead || '' });
+      const addr = el('input', { maxLength: 900, placeholder: '바꿀 때만 붙여넣기' });
       addr.addEventListener('input', async ()=>{
         const url = addr.value.trim();
         const info = await lookup(url);
@@ -458,24 +467,37 @@
       });
       const actions = el('form', { className: 'workActions' });
       if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
-      actions.append(addr, el('span', { className: 'mark' }, input, el('button', { className: 'btn green', textContent: '화로 고치기' })));
+      actions.append(el('label', { className: 'wide' }, '제목', name), el('label', {}, '마크', site), el('label', {}, '본 회차', input),
+        el('label', { className: 'wide' }, '본 화의 주소', addr), el('button', { className: 'btn green', textContent: '저장' }));
       actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
         if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
       }}));
       actions.addEventListener('submit', async e=>{
         e.preventDefault();
+        const title = name.value.trim();
         const url = addr.value.trim();
-        const found = url && !typed ? (await lookup(url)).ep : null;
-        const ep = found || Number(input.value) || w.lastRead;
-        if(!ep && !url){ toast('본 회차나 주소를 넣어 주세요.'); return; }
-        const pattern = url ? await readAddress(url) : null;
-        if(url && !pattern) return;
+        if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
+        if(url && !typed){
+          const { ep } = await lookup(url);
+          if(!ep){
+            typed = true;
+            input.focus();
+            toast('주소에서 회차를 찾지 못했어요. 본 회차를 확인하고 다시 저장해 주세요.');
+            return;
+          }
+          input.value = ep;
+        }
+        const args = { p_id: w.id, p_ep: Number(input.value) || 0, p_title: title, p_site: site.value };
+        args.p_pattern = url ? await readAddress(url) : null;
+        if(url && !args.p_pattern) return;
         openId = null;
-        act('wt_save_progress', { p_id: w.id, p_ep: ep, p_pattern: pattern }, ep ? `${ep}화까지 본 걸로 저장했어요.` : '주소를 저장했어요.');
+        if(!await act('wt_save_progress', args, '저장했어요.')) openId = w.id;
       });
       const progress = w.lastRead ? `${w.lastRead}화` : (hasEp ? '아직 안 봄' : '회차 미입력');
       const open = link(w, next, '', 'open');
-      open.append(el('span', { className: 'workTitle', textContent: w.title }),
+      const title = el('span', { className: 'workTitle' }, w.title);
+      if(w.site) title.prepend(el('span', { className: `badge ${w.site}`, textContent: SITES[w.site] }));
+      open.append(title,
         el('span', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }));
       const edit = el('div', { className: 'edit', hidden: openId !== w.id },
         el('div', { className: 'date', textContent: `${new Date(w.updatedAt).toLocaleDateString('ko-KR')} 기록` }), actions);
@@ -516,7 +538,7 @@
 
   // ---- 백업 / PIN 변경 ----
   $('exportBtn').addEventListener('click', ()=>{
-    const data = { serverNum: state.serverNum, works: state.works.map(({ title, pattern, lastRead })=>({ title, pattern, lastRead })) };
+    const data = { serverNum: state.serverNum, works: state.works.map(({ title, pattern, lastRead, site })=>({ title, pattern, lastRead, site })) };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     el('a', { href: url, download: 'webtoon-manager-data.json' }).click();
     setTimeout(()=>URL.revokeObjectURL(url), 1000);
@@ -533,7 +555,8 @@
       works = data.works.map(w=>({
         title: String(w.title).trim(),
         pattern: String(w.pattern).trim(),
-        lastRead: parseInt(w.lastRead, 10) || 0
+        lastRead: parseInt(w.lastRead, 10) || 0,
+        site: Object.hasOwn(SITES, w.site) ? w.site : ''
       }));
     }catch(e){
       toast('백업 파일 형식이 맞지 않아요.');
@@ -558,7 +581,7 @@
 
   // 다른 기기에서 바꾼 내용을 화면으로 돌아올 때 반영합니다.
   document.addEventListener('visibilitychange', ()=>{
-    if(!document.hidden && token && state && document.activeElement.tagName !== 'INPUT') act('wt_load', {});
+    if(!document.hidden && token && state && !openId && document.activeElement.tagName !== 'INPUT') act('wt_load', {});
   });
 
   // ---- 홈 화면 설치 (Android Chrome) ----
