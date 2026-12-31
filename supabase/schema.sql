@@ -3,6 +3,7 @@
 -- PIN은 여기에 적지 않습니다. 설정 방법은 README를 보세요.
 
 create extension if not exists pgcrypto with schema extensions;
+create extension if not exists http with schema extensions;
 create schema if not exists private;
 revoke all on schema private from public, anon, authenticated;
 
@@ -27,7 +28,7 @@ create table if not exists private.wt_sessions (
   expires_at timestamptz not null
 );
 
--- 휴대폰 공유 메뉴용 키. 회차 기록(wt_record)만 할 수 있습니다.
+-- 휴대폰 공유 메뉴용 키. 공유 저장(wt_record)과 제목 조회(wt_lookup)만 할 수 있습니다.
 create table if not exists private.wt_devices (
   key_hash   text primary key,
   created_at timestamptz not null default now()
@@ -114,7 +115,9 @@ $$;
 
 -- ---------- 페이지가 호출하는 함수 ----------
 
-create or replace function public.wt_login(p_pin text) returns jsonb
+-- p_keep: 홈 화면에 설치한 앱이면 180일, 아니면 12시간 동안 로그인을 유지합니다.
+drop function if exists public.wt_login(text);
+create or replace function public.wt_login(p_pin text, p_keep boolean default false) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
   r jsonb := private.wt_check_pin(p_pin);
@@ -123,7 +126,7 @@ begin
   if not (r->>'ok')::boolean then return r; end if;
   delete from private.wt_sessions where expires_at <= now();
   t := encode(extensions.gen_random_bytes(32), 'hex');
-  insert into private.wt_sessions values (private.wt_token_hash(t), now() + interval '12 hours');
+  insert into private.wt_sessions values (private.wt_token_hash(t), now() + case when p_keep then interval '180 days' else interval '12 hours' end);
   return private.wt_state() || jsonb_build_object('token', t);
 end $$;
 
@@ -199,22 +202,56 @@ begin
   return jsonb_build_object('ok', true, 'key', k);
 end $$;
 
+-- 웹툰 페이지의 <title>을 읽어 줍니다. blacktoon571.com처럼 번호가 붙은 도메인만 읽습니다.
+create or replace function public.wt_lookup(p_auth text, p_url text) returns jsonb
+language plpgsql security definer set search_path = '' set statement_timeout = '8s' as $$
+declare t text;
+begin
+  if not private.wt_session_ok(p_auth)
+    and not exists (select 1 from private.wt_devices where key_hash = private.wt_token_hash(p_auth)) then
+    return private.wt_no_session();
+  end if;
+  if p_url is null or p_url !~* '^https?://[^/?#:@]*[a-z-][0-9]{3,}\.[a-z]+/' then
+    return '{"ok": false, "reason": "unsupported"}'::jsonb;
+  end if;
+  begin
+    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '5000');
+    select substring(r.content from '(?i)<title[^>]*>([^<]*)</title>') into t
+      from extensions.http_get(p_url) r where r.status = 200;
+  exception when others then t := null;
+  end;
+  if t is null then return '{"ok": false, "reason": "fetch"}'::jsonb; end if;
+  return jsonb_build_object('ok', true, 'title', left(t, 500));
+end $$;
+
 -- 공유받은 주소로 등록된 작품을 찾아 마지막으로 본 화를 바꿉니다.
 -- 회차를 모르면 새 주소일 때만 이전 회차에 1을 더합니다.
-create or replace function public.wt_record(p_key text, p_pattern text, p_ep int default null, p_server int default null) returns jsonb
+-- 등록되지 않은 작품은 제목(p_title)을 알 때 새로 등록합니다.
+drop function if exists public.wt_record(text, text, int, int);
+create or replace function public.wt_record(p_key text, p_pattern text, p_ep int default null, p_server int default null, p_title text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
   w private.wt_works;
   same boolean;
   ep int;
+  k text := private.wt_work_key(p_pattern);
+  known boolean;
 begin
   if not exists (select 1 from private.wt_devices where key_hash = private.wt_token_hash(p_key)) then
     return '{"ok": false, "reason": "device"}'::jsonb;
   end if;
   select * into w from private.wt_works
-    where private.wt_work_key(pattern) = private.wt_work_key(p_pattern)
+    where private.wt_work_key(pattern) = k
     order by updated_at desc limit 1 for update;
-  if not found then return '{"ok": false, "reason": "unregistered"}'::jsonb; end if;
+  if not found then
+    if k is null or coalesce(p_title, '') = '' then return '{"ok": false, "reason": "unregistered"}'::jsonb; end if;
+    -- 다른 사이트의 번호로 서버 번호가 바뀌지 않게, 이미 쓰는 사이트일 때만 번호를 올립니다.
+    known := not exists (select 1 from private.wt_works)
+      or exists (select 1 from private.wt_works where split_part(private.wt_work_key(pattern), '/', 1) = split_part(k, '/', 1));
+    insert into private.wt_works (title, pattern, last_read) values (left(p_title, 200), p_pattern, coalesce(p_ep, 0));
+    update private.wt_config set server_num = p_server where id = 1 and known and p_server > server_num;
+    return jsonb_build_object('ok', true, 'added', true, 'title', left(p_title, 200), 'ep', coalesce(p_ep, 0));
+  end if;
 
   same := regexp_replace(regexp_replace(w.pattern, '[?#].*$', ''), '^.*/', '')
         = regexp_replace(regexp_replace(p_pattern, '[?#].*$', ''), '^.*/', '');
@@ -254,7 +291,7 @@ begin
            where p.pronamespace = 'public'::regnamespace
              and p.proname in ('wt_login','wt_logout','wt_load','wt_set_server','wt_add_work',
                                'wt_save_progress','wt_delete_work','wt_import','wt_change_pin',
-                               'wt_register_device','wt_record')
+                               'wt_register_device','wt_record','wt_lookup')
   loop
     execute format('revoke all on function %s from public, authenticated', f);
     execute format('grant execute on function %s to anon', f);
