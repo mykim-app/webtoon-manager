@@ -22,8 +22,8 @@ create table if not exists private.wt_works (
   last_read  int not null default 0 check (last_read >= 0),
   updated_at timestamptz not null default now()
 );
--- 원래 연재처 표시: 네이버 웹툰, 카카오웹툰, 없음('')
-alter table private.wt_works add column if not exists site text not null default '' check (site in ('', 'naver', 'kakao'));
+-- 네이버 웹툰 여부: null = 아직 확인 안 함, '' = 네이버에 없음. wt_mark가 채웁니다.
+alter table private.wt_works add column if not exists site text check (site in ('', 'naver'));
 
 create table if not exists private.wt_sessions (
   token_hash text primary key,
@@ -115,6 +115,12 @@ language sql immutable set search_path = '' as $$
     from '^https?://(?:www\.|m\.)?([^/]+/.+/)[^/]*$')
 $$;
 
+-- 제목 비교용: 띄어쓰기, 문장부호, 대소문자를 무시합니다.
+create or replace function private.wt_title_key(p text) returns text
+language sql immutable set search_path = '' as $$
+  select coalesce(nullif(regexp_replace(lower(p), '[^[:alnum:]]', '', 'g'), ''), p)
+$$;
+
 -- ---------- 페이지가 호출하는 함수 ----------
 
 -- p_keep: 홈 화면에 설치한 앱이면 180일, 아니면 12시간 동안 로그인을 유지합니다.
@@ -163,16 +169,17 @@ begin
   return private.wt_state();
 end $$;
 
--- 비워 둔(null) 제목, 연재처, 주소는 그대로 둡니다.
+-- 비워 둔(null) 제목과 주소는 그대로 둡니다.
 -- 회차가 늘거나 주소가 바뀔 때만 기록한 시각을 바꿉니다. 오타를 고쳐도 목록 순서는 그대로입니다.
 drop function if exists public.wt_save_progress(text, bigint, int);
 drop function if exists public.wt_save_progress(text, bigint, int, text);
-create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null, p_title text default null, p_site text default null) returns jsonb
+drop function if exists public.wt_save_progress(text, bigint, int, text, text, text);
+create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null, p_title text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern),
-      title = coalesce(p_title, title), site = coalesce(p_site, site),
+      title = coalesce(p_title, title), site = case when p_title <> title then null else site end,
       updated_at = case when p_ep > last_read or p_pattern <> pattern then now() else updated_at end
     where id = p_id;
   return private.wt_state();
@@ -192,8 +199,8 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   delete from private.wt_works where true;
-  insert into private.wt_works (title, pattern, last_read, site)
-    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0), coalesce(w->>'site', '')
+  insert into private.wt_works (title, pattern, last_read)
+    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0)
     from jsonb_array_elements(p_works) with ordinality as e(w, n) order by n;
   update private.wt_config set server_num = p_num where id = 1;
   return private.wt_state();
@@ -228,6 +235,28 @@ begin
   end;
   if t is null then return '{"ok": false, "reason": "fetch"}'::jsonb; end if;
   return jsonb_build_object('ok', true, 'title', left(t, 500));
+end $$;
+
+-- 작품 제목을 네이버 웹툰에서 검색해, 제목이 같은 작품이 있으면 네이버로 표시합니다.
+-- 검색에 실패하면 null로 남아 다음에 다시 확인합니다.
+create or replace function public.wt_mark(p_token text, p_id bigint) returns jsonb
+language plpgsql security definer set search_path = '' set statement_timeout = '8s' as $$
+declare t text; s text;
+begin
+  if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
+  select title into t from private.wt_works where id = p_id;
+  begin
+    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '5000');
+    select case when exists (
+        select 1 from jsonb_array_elements(r.content::jsonb->'searchWebtoonResult'->'searchViewList') e
+        where private.wt_title_key(e->>'titleName') = private.wt_title_key(t)
+      ) then 'naver' else '' end into s
+      from extensions.http_get('https://comic.naver.com/api/search/all?keyword=' || extensions.urlencode(t)) r
+      where r.status = 200 and r.content::jsonb ? 'searchWebtoonResult';
+  exception when others then s := null;
+  end;
+  update private.wt_works set site = s where id = p_id and title = t;
+  return jsonb_build_object('ok', true, 'site', s);
 end $$;
 
 -- 공유받은 주소로 등록된 작품을 찾아 마지막으로 본 화를 바꿉니다.
@@ -297,7 +326,7 @@ begin
            where p.pronamespace = 'public'::regnamespace
              and p.proname in ('wt_login','wt_logout','wt_load','wt_set_server','wt_add_work',
                                'wt_save_progress','wt_delete_work','wt_import','wt_change_pin',
-                               'wt_register_device','wt_record','wt_lookup')
+                               'wt_register_device','wt_record','wt_lookup','wt_mark')
   loop
     execute format('revoke all on function %s from public, authenticated', f);
     execute format('grant execute on function %s to anon', f);
