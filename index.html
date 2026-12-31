@@ -47,11 +47,13 @@
   .work:last-child{border-bottom:none;padding-bottom:0}
   .workHead{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
   .workTitle{font-weight:700;overflow-wrap:anywhere}
-  .last{font-size:13px;color:var(--muted);white-space:nowrap}
+  .date{font-size:13px;color:#555;white-space:nowrap}
+  .progress{font-size:22px;font-weight:800;line-height:1.3;color:#0b57d0;margin-top:2px}
+  .progress.none{font-size:16px;color:#8a4b00}
   .url{display:block;font-size:12px;color:var(--accent);overflow-wrap:anywhere;margin:4px 0 10px}
   .workActions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .mark{display:inline-flex;gap:6px}
-  .mark input{width:84px}
+  .mark input{width:92px;font-size:18px;font-weight:700}
   .workActions .addr{flex:1 1 100%}
   .workActions .danger{margin-left:auto}
 
@@ -124,21 +126,21 @@
 
   <form class="card" id="addForm">
     <div class="row">
-      <div class="field">
-        <label for="title">작품 제목</label>
-        <input id="title" maxlength="200" placeholder="예: 망자의 머리카락" required>
-      </div>
-      <div class="field">
+      <div class="field" style="flex:1 1 100%">
         <label for="pattern">본 화의 주소</label>
         <input id="pattern" maxlength="900" placeholder="https://사이트570.com/webtoons/1/2.html" required>
       </div>
+      <div class="field">
+        <label for="title">작품 제목 (자동)</label>
+        <input id="title" maxlength="200">
+      </div>
       <div class="field" style="flex:0 1 110px;min-width:110px">
-        <label for="newEp">본 회차 (선택)</label>
+        <label for="newEp">본 회차 (자동)</label>
         <input id="newEp" type="number" min="1" max="2147483646">
       </div>
       <button class="btn">등록</button>
     </div>
-    <div class="hint">주소창의 주소를 그대로 붙여넣으세요. 예전 서버 번호여도 현재 번호로 자동으로 바뀌어요.</div>
+    <div class="hint" id="addHint" role="status">주소만 붙여넣으면 제목과 회차를 가져와요. 예전 서버 번호여도 현재 번호로 바뀌어요.</div>
   </form>
 
   <details class="card">
@@ -169,12 +171,15 @@
 <script>
 (function(){
   const TOKEN_KEY = 'webtoon_manager_token';
-  const DEVICE_KEY = 'webtoon_manager_device'; // 회차 기록만 할 수 있는 키. 목록은 볼 수 없습니다.
+  const DEVICE_KEY = 'webtoon_manager_device'; // 공유 저장만 할 수 있는 키. 목록은 볼 수 없습니다.
   const $ = id => document.getElementById(id);
-  let token = sessionStorage.getItem(TOKEN_KEY);
+  let shared = readShare();  // 공유 메뉴로 받은 주소
+  // 홈 화면에 설치한 앱은 로그인을 유지하고, 일반 브라우저 탭은 닫으면 잠깁니다.
+  const isApp = !!shared || matchMedia('(display-mode: standalone)').matches;
+  const store = isApp ? localStorage : sessionStorage;
+  let token = store.getItem(TOKEN_KEY);
   let state = null;
   let toastTimer;
-  let shared = readShare();  // 공유 메뉴로 받은 주소
   let addShared = false;     // 등록 안 된 작품이라 등록 칸에 채워야 하는지
 
   function toast(msg){
@@ -225,7 +230,7 @@
   function showLock(msg){
     token = null;
     state = null;
-    sessionStorage.removeItem(TOKEN_KEY);
+    store.removeItem(TOKEN_KEY);
     $('app').hidden = true;
     $('shareScreen').hidden = true;
     $('list').replaceChildren();
@@ -241,6 +246,7 @@
     render();
     if(addShared){
       $('pattern').value = shared.url;
+      $('title').value = shared.name;
       $('newEp').value = shared.ep || '';
       $('title').focus();
       toast('등록되지 않은 작품이에요. 제목을 넣고 등록해 주세요.');
@@ -252,7 +258,7 @@
   // 홈 화면에 설치한 앱에서만 기록용 키를 받아 둡니다.
   async function registerDevice(){
     if(localStorage.getItem(DEVICE_KEY)) return;
-    if(!shared && !matchMedia('(display-mode: standalone)').matches) return;
+    if(!isApp) return;
     const r = await rpc('wt_register_device', { p_token: token });
     if(r.ok) localStorage.setItem(DEVICE_KEY, r.key);
   }
@@ -266,9 +272,34 @@
     if(!parts.some(Boolean)) return null;
     history.replaceState(null, '', location.pathname);
     const url = (parts.join(' ').match(/https?:\/\/\S+/i) || [''])[0];
-    const words = `${parts[2]} ${parts[1]}`.replace(/https?:\/\/\S+/gi, ' ');
-    const ep = words.match(/(\d{1,5})\s*[화회]/);
-    return { url, ep: ep ? Number(ep[1]) : null };
+    const info = parseTitle(`${parts[2]}  ${parts[1]}`.replace(/https?:\/\/\S+/gi, ' '));
+    return { url, ...info };
+  }
+
+  // '픽 미 업! 231화      BlackToon 블랙툰 - …' → 이름 '픽 미 업!', 회차 231
+  function parseTitle(text){
+    text = text.trim();
+    const m = text.match(/^(.*?)\s*(?:제\s*)?(\d{1,5})(?:\.\d+)?\s*[화회](?!차)(?!.*\d\s*[화회](?!차))/s);
+    const name = m ? m[1] : text.split(/\s{2,}|\s[-|]\s/)[0];
+    return { name: name.replace(/\s+/g, ' ').trim().slice(0, 200), ep: m && Number(m[2]) || null };
+  }
+
+  // 주소의 페이지 제목을 DB 서버가 대신 읽어 옵니다. 실패하면 빈 값이라 직접 넣으면 됩니다.
+  const lookups = new Map();
+  function lookup(url){
+    const m = url.match(SERVER_RE);
+    if(!m) return Promise.resolve({ name: '', ep: null });
+    const num = Math.max(Number(m[2]), state ? state.serverNum : 0);
+    const live = toPattern(url).replace('{N}', num);
+    if(!lookups.has(live)) lookups.set(live, (async ()=>{
+      try{
+        const r = await rpc('wt_lookup', { p_auth: token || localStorage.getItem(DEVICE_KEY), p_url: live });
+        if(r.ok) return parseTitle(new DOMParser().parseFromString(r.title, 'text/html').documentElement.textContent);
+      }catch(e){}
+      lookups.delete(live);
+      return { name: '', ep: null };
+    })());
+    return lookups.get(live);
   }
 
   function showShare(title, msg){
@@ -288,10 +319,19 @@
       if(token) await registerDevice();
       const key = localStorage.getItem(DEVICE_KEY);
       if(!key){ showLock('이 휴대폰은 처음이에요. PIN을 한 번 넣으면 바로 저장돼요.'); return; }
+      if(!shared.name || !shared.ep){
+        const info = await lookup(shared.url);
+        shared.name = shared.name || info.name;
+        shared.ep = shared.ep || info.ep;
+      }
       const m = shared.url.match(SERVER_RE);
       const r = await rpc('wt_record', { p_key: key, p_pattern: toPattern(shared.url), p_ep: shared.ep,
-        p_server: m && Number(m[2]) <= 2147483647 ? Number(m[2]) : null });
-      if(r.ok){
+        p_server: m && Number(m[2]) <= 2147483647 ? Number(m[2]) : null, p_title: shared.name || null });
+      if(r.ok && r.added){
+        showShare(r.title, r.ep ? `새 작품으로 등록했어요. ${r.ep}화까지 봄.` : '새 작품으로 등록했어요. 회차를 넣어 주세요.');
+        $('shareEp').value = r.ep || '';
+        $('shareForm').hidden = false;
+      }else if(r.ok){
         const guess = r.guessed ? ' 화면에서 회차를 찾지 못해 이전 회차에 1을 더했어요.' : '';
         showShare(r.title, r.ep ? `${r.ep}화까지 본 걸로 저장했어요.${guess}` : '주소를 저장했어요. 회차를 넣어 주세요.');
         $('shareEp').value = r.ep || '';
@@ -314,7 +354,7 @@
     saveShared();
   });
   $('shareRetry').addEventListener('click', saveShared);
-  $('shareList').addEventListener('click', ()=>{ shared = null; openList(); });
+  $('shareList').addEventListener('click', ()=>{ shared = null; addShared = false; openList(); });
 
   async function login(){
     const pin = $('pin').value;
@@ -323,10 +363,10 @@
     $('unlockBtn').disabled = true;
     $('lockMsg').textContent = '';
     try{
-      const r = await rpc('wt_login', { p_pin: pin });
+      const r = await rpc('wt_login', { p_pin: pin, p_keep: isApp });
       if(r.ok){
         token = r.token;
-        sessionStorage.setItem(TOKEN_KEY, token);
+        store.setItem(TOKEN_KEY, token);
         state = r;
         if(shared && !addShared) await saveShared();
         else{
@@ -389,8 +429,14 @@
     $('list').replaceChildren(...state.works.map(w=>{
       const next = w.lastRead + 1;
       const hasEp = w.pattern.includes('{E}');
-      const input = el('input', { type: 'number', min: 1, max: 2147483646, value: hasEp || w.lastRead ? next : '', required: hasEp, ariaLabel: `${w.title} 본 회차` });
+      let typed = false;
+      const input = el('input', { oninput: ()=>{ typed = true; }, type: 'number', min: 1, max: 2147483646, value: hasEp || w.lastRead ? next : '', required: hasEp, ariaLabel: `${w.title} 본 회차` });
       const addr = el('input', { className: 'addr', maxLength: 900, placeholder: '새로 본 화의 주소 붙여넣기 (선택)', ariaLabel: `${w.title} 새로 본 화의 주소` });
+      addr.addEventListener('input', async ()=>{
+        const url = addr.value.trim();
+        const info = await lookup(url);
+        if(info.ep && !typed && addr.value.trim() === url) input.value = info.ep;
+      });
       const actions = el('form', { className: 'workActions' });
       if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
       actions.append(link(w, next, hasEp ? `${next}화 보기` : '저장한 화 열기', 'btn'));
@@ -400,20 +446,20 @@
       }}));
       actions.addEventListener('submit', async e=>{
         e.preventDefault();
-        const ep = Number(input.value) || w.lastRead;
         const url = addr.value.trim();
+        const found = url && !typed ? (await lookup(url)).ep : null;
+        const ep = found || Number(input.value) || w.lastRead;
         if(!ep && !url){ toast('본 회차나 주소를 넣어 주세요.'); return; }
         const pattern = url ? await readAddress(url) : null;
         if(url && !pattern) return;
         act('wt_save_progress', { p_id: w.id, p_ep: ep, p_pattern: pattern }, ep ? `${ep}화까지 본 걸로 저장했어요.` : '주소를 저장했어요.');
       });
-      const last = w.lastRead
-        ? `${w.lastRead}화까지 봄 · ${new Date(w.updatedAt).toLocaleDateString('ko-KR')}`
-        : (hasEp ? '아직 안 봄' : '회차 미입력');
+      const progress = w.lastRead ? `${w.lastRead}화까지 봄` : (hasEp ? '아직 안 봄' : '회차 미입력');
       return el('div', { className: 'work' },
         el('div', { className: 'workHead' },
           el('span', { className: 'workTitle', textContent: w.title }),
-          el('span', { className: 'last', textContent: last })),
+          el('span', { className: 'date', textContent: new Date(w.updatedAt).toLocaleDateString('ko-KR') })),
+        el('div', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }),
         link(w, next, makeLink(w, next), 'url'),
         actions);
     }));
@@ -424,8 +470,24 @@
     act('wt_set_server', { p_num: Number($('serverNum').value) }, '서버 번호를 저장했어요.');
   });
 
+  // 주소를 넣으면 비어 있는 제목과 회차를 채웁니다.
+  const ADD_HINT = $('addHint').textContent;
+  async function fillAdd(){
+    const url = $('pattern').value.trim();
+    if(!SERVER_RE.test(url)){ $('addHint').textContent = ADD_HINT; return; }
+    $('addHint').textContent = '제목과 회차를 가져오는 중…';
+    const info = await lookup(url);
+    if($('pattern').value.trim() !== url) return;
+    if(!$('title').value.trim()) $('title').value = info.name;
+    if(!$('newEp').value) $('newEp').value = info.ep || '';
+    $('addHint').textContent = info.name ? '가져왔어요. 맞는지 보고 등록을 눌러 주세요.' : '제목을 가져오지 못했어요. 직접 넣어 주세요.';
+  }
+  $('pattern').addEventListener('input', fillAdd);
+  $('addForm').addEventListener('reset', ()=>{ $('addHint').textContent = ADD_HINT; });
+
   $('addForm').addEventListener('submit', async e=>{
     e.preventDefault();
+    if(!$('title').value.trim()) await fillAdd();
     const title = $('title').value.trim();
     if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
     const pattern = await readAddress($('pattern').value.trim());
@@ -498,7 +560,7 @@
       const r = await rpc('wt_load', { p_token: token });
       if(r.ok){ state = r; showApp(); registerDevice().catch(()=>{}); } else showLock(lockMsg);
     }catch(e){
-      showLock('저장 서버에 연결하지 못했어요.');
+      showShare('목록을 열지 못했어요', '저장 서버에 연결하지 못했어요. 잠시 뒤 다시 눌러 주세요.');
     }
   }
   if(shared) saveShared(); else openList();
