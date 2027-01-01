@@ -48,6 +48,8 @@
   .open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;min-height:48px;padding:6px 0;
     color:inherit;text-decoration:none}
   .workTitle{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .status{text-align:right;white-space:nowrap;line-height:1.15}
+  .when{display:block;font-size:11px;color:var(--muted)}
   .progress{font-size:18px;font-weight:800;color:#0b57d0;white-space:nowrap}
   .progress.none{font-size:14px;color:#8a4b00}
   .more{width:44px;height:48px;border:0;border-radius:6px;background:none;color:var(--muted);font-size:20px;cursor:pointer}
@@ -533,6 +535,17 @@
     if(changed && state && openId === null) render();
   }
 
+  // 마지막으로 기록한 날: 오늘, 어제, 3일 전, 12.25, 2025.12.25
+  function whenText(iso){
+    const d = new Date(iso), now = new Date();
+    const day = x => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) / 864e5;
+    const ago = day(now) - day(d);
+    if(ago <= 0) return '오늘';
+    if(ago === 1) return '어제';
+    if(ago < 7) return `${ago}일 전`;
+    return `${d.getFullYear() === now.getFullYear() ? '' : d.getFullYear() + '.'}${d.getMonth() + 1}.${d.getDate()}`;
+  }
+
   function render(){
     if(!$('serverForm').contains(document.activeElement)){
       $('serverSub').value = state.serverSub;
@@ -600,7 +613,9 @@
       if(w.site) title.prepend(el('span', { className: `badge ${w.site}`, textContent: SITES[w.site] }));
       if(dups.includes(w)) title.prepend(el('span', { className: 'badge dup', textContent: '중복' }));
       open.append(title,
-        el('span', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }));
+        el('span', { className: 'status' },
+          el('span', { className: w.lastRead ? 'progress' : 'progress none', textContent: progress }),
+          el('span', { className: 'when', textContent: whenText(w.updatedAt) })));
       const edit = el('div', { className: 'edit', hidden: openId !== w.id },
         el('div', { className: 'date', textContent: `${new Date(w.updatedAt).toLocaleDateString('ko-KR')} 기록` }), actions);
       const more = el('button', { type: 'button', className: 'more', textContent: '⋮', ariaLabel: `${w.title} 고치기 · 삭제`, ariaExpanded: String(!edit.hidden),
