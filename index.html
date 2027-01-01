@@ -27,9 +27,9 @@
   .row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
   .field{flex:1;min-width:160px}
   label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
-  input{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
+  input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:6px;
     font-size:16px;background:#fff;color:var(--ink)}
-  input:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
   .btn{display:inline-block;padding:9px 14px;border:1px solid transparent;border-radius:6px;font-size:14px;
     font-weight:600;cursor:pointer;background:var(--accent);color:#fff;white-space:nowrap;text-decoration:none}
   .btn:disabled{opacity:.5;cursor:default}
@@ -254,7 +254,7 @@
   }
 
   // 화면으로 돌아왔을 때 조용히 새로 읽습니다. 그사이 저장이나 입력을 시작했으면 버립니다.
-  const isEditing = () => openId !== null || document.activeElement.tagName === 'INPUT';
+  const isEditing = () => openId !== null || ['INPUT', 'SELECT'].includes(document.activeElement.tagName);
   async function refresh(){
     if(document.hidden || !token || !state || pending || isEditing()) return;
     const used = token, seq = actSeq;
@@ -526,7 +526,7 @@
       if(r && r.reason === 'session') break;
       if(!r || !r.ok || r.site === null){ markFailed.add(w.id + w.title); failed++; continue; }
       failed = 0;
-      const now = state && state.works.find(x=>x.id === w.id && x.title === w.title);
+      const now = state && state.works.find(x=>x.id === w.id && x.title === w.title && x.site === null);
       if(now){ now.site = r.site; changed = changed || !!r.site; }
     }
     marking = false;
@@ -558,9 +558,14 @@
         const info = await lookup(url);
         if(info.ep && !typed && addr.value.trim() === url) input.value = info.ep;
       });
+      // 고르지 않으면 그대로 둡니다. '자동으로 찾기'를 고르면 비운 뒤 다시 검색합니다.
+      const mark = el('select', {}, ...[['', '없음'], ...Object.entries(SITES), ['auto', '자동으로 찾기']]
+        .map(([value, text])=>el('option', { value, textContent: text })));
+      const oldMark = w.site === null ? 'auto' : w.site;
+      mark.value = oldMark;
       const actions = el('form', { className: 'workActions' });
       if(hasEp && w.lastRead) actions.append(link(w, w.lastRead, `${w.lastRead}화 다시 보기`, 'btn secondary'));
-      actions.append(el('label', { className: 'wide' }, '제목', name), el('label', {}, '본 회차', input),
+      actions.append(el('label', { className: 'wide' }, '제목', name), el('label', {}, '본 회차', input), el('label', {}, '마크', mark),
         el('label', { className: 'wide' }, '본 화의 주소', addr), el('button', { className: 'btn green', textContent: '저장' }));
       actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
         if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
@@ -583,6 +588,10 @@
         args.p_pattern = url ? await readAddress(url) : null;
         if(url && !args.p_pattern) return;
         openId = null;
+        if(mark.value !== oldMark){
+          args.p_site = mark.value;
+          markFailed.delete(w.id + title);
+        }
         if(!await act('wt_save_progress', args, '저장했어요.')) openId = w.id;
       });
       const progress = w.lastRead ? `${w.lastRead}화` : (hasEp ? '아직 안 봄' : '회차 미입력');

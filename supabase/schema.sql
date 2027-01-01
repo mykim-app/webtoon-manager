@@ -219,19 +219,20 @@ begin
   return private.wt_state();
 end $$;
 
--- 비워 둔(null) 제목과 주소는 그대로 둡니다.
+-- 비워 둔(null) 제목, 주소, 마크는 그대로 둡니다. 마크가 'auto'면 비워서 wt_mark가 다시 찾게 합니다.
 -- 회차가 늘거나 주소가 바뀔 때만 기록한 시각을 바꿉니다. 오타를 고쳐도 목록 순서는 그대로입니다.
 drop function if exists public.wt_save_progress(text, bigint, int);
 drop function if exists public.wt_save_progress(text, bigint, int, text);
-drop function if exists public.wt_save_progress(text, bigint, int, text, text, text);
-create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null, p_title text default null) returns jsonb
+drop function if exists public.wt_save_progress(text, bigint, int, text, text);
+create or replace function public.wt_save_progress(p_token text, p_id bigint, p_ep int, p_pattern text default null, p_title text default null, p_site text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern),
       title = coalesce(p_title, title),
-      -- 띄어쓰기나 문장부호만 고쳤으면 연재처 마크를 그대로 둡니다.
-      site = case when private.wt_title_key(p_title) <> private.wt_title_key(title) then null else site end,
+      -- 제목을 바꿔도 붙어 있는 마크는 둡니다. 마크를 못 찾았던 작품만 새 제목으로 다시 찾습니다.
+      site = case when p_site is not null then nullif(p_site, 'auto')
+        when site = '' and private.wt_title_key(p_title) <> private.wt_title_key(title) then null else site end,
       updated_at = case when p_ep > last_read or p_pattern <> pattern then now() else updated_at end
     where id = p_id;
   return private.wt_state();
@@ -300,7 +301,7 @@ begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   select title into t from private.wt_works where id = p_id;
   s := private.wt_find_site(t);
-  update private.wt_works set site = s where id = p_id and title = t;
+  update private.wt_works set site = s where id = p_id and title = t and site is null;  -- 그사이 직접 고른 마크는 덮지 않습니다.
   return jsonb_build_object('ok', true, 'site', s);
 end $$;
 
