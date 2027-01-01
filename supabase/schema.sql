@@ -139,9 +139,10 @@ $$;
 -- 카카오는 공식 다음 검색 API를 씁니다. Vault에 kakao_rest_key가 없으면 건너뜁니다.
 create or replace function private.wt_find_site(p_title text) returns text
 language plpgsql security definer set search_path = '' as $$
-declare h extensions.http_response; k text;
+declare h extensions.http_response; k text; q text;
 begin
-  perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '3500');
+  -- 요청이 최대 3번이라 합쳐도 wt_mark의 제한 시간(8초) 안에 끝납니다.
+  perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '2400');
   h := extensions.http_get('https://comic.naver.com/api/search/all?keyword=' || extensions.urlencode(p_title));
   if h.status <> 200 or not h.content::jsonb ? 'searchWebtoonResult' then return null; end if;
   if exists (
@@ -151,16 +152,20 @@ begin
 
   select decrypted_secret into k from vault.decrypted_secrets where name = 'kakao_rest_key';
   if k is null then return ''; end if;
-  h := extensions.http(('GET',
-    'https://dapi.kakao.com/v2/search/web?size=50&query=' || extensions.urlencode('site:page.kakao.com/content ' || p_title),
-    array[extensions.http_header('Authorization', 'KakaoAK ' || k)], null, null)::extensions.http_request);
-  if h.status <> 200 then return null; end if;
-  if exists (
-    select 1 from jsonb_array_elements(h.content::jsonb->'documents') e
-    where e->>'url' ~ '^https?://page[.]kakao[.]com/(content|home)/'
-      and private.wt_title_key(regexp_replace(regexp_replace(e->>'title', '<[^>]*>', '', 'g'), ' - 웹툰.*$| [|] 카카오.*$', ''))
-        = private.wt_title_key(p_title)
-  ) then return 'kakao'; end if;
+  -- 두 검색어의 결과가 서로 달라 차례로 찾습니다. categoryUid=11은 웹소설이라 뺍니다.
+  foreach q in array array['site:page.kakao.com/content ', 'site:page.kakao.com '] loop
+    h := extensions.http(('GET',
+      'https://dapi.kakao.com/v2/search/web?size=50&query=' || extensions.urlencode(q || p_title),
+      array[extensions.http_header('Authorization', 'KakaoAK ' || k)], null, null)::extensions.http_request);
+    if h.status <> 200 then return null; end if;
+    if exists (
+      select 1 from jsonb_array_elements(h.content::jsonb->'documents') e
+      where e->>'url' ~ '^https?://page[.]kakao[.]com/(content|home)[/?]'
+        and e->>'url' !~ 'categoryUid=11(&|$)'
+        and private.wt_title_key(regexp_replace(regexp_replace(e->>'title', '<[^>]*>', '', 'g'), ' - 웹툰.*$| [|] 카카오.*$', ''))
+          = private.wt_title_key(p_title)
+    ) then return 'kakao'; end if;
+  end loop;
   return '';
 exception when others then return null;
 end $$;
