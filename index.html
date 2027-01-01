@@ -342,10 +342,15 @@
   function parseTitle(text){
     text = text.trim();
     const m = text.match(/^(.*?)\s*(?:제\s*)?(\d{1,5})(?:\.\d+)?\s*[화회](?!차)(?!.*\d\s*[화회](?!차))/s);
-    const name = m ? m[1] : text.split(/\s{2,}|\s[-|]\s/)[0];
-    const ep = m && Number(m[2]) || null;
-    // '0134 - 작품 이름 134화'처럼 앞에 회차가 한 번 더 붙으면 뺍니다.
-    return { name: name.replace(/^(\d+)\s*-\s+/, (all, n)=>Number(n) === ep ? '' : all).replace(/\s+/g, ' ').trim().slice(0, 200), ep };
+    let name = m ? m[1] : text.split(/\s{2,}|(?<!^\d+)\s[-|]\s|\s+(?=blacktoon\b)/i)[0];
+    let ep = m && Number(m[2]) || null;
+    // '작품 이름 067'처럼 '화' 없이 회차로 끝나는 제목. 연도 같은 숫자를 피하려고 2~3자리나 0으로 시작하는 수만 봅니다.
+    const tail = !m && name.match(/^(.*\S)\s+(\d{2,3}|0\d{1,4})(?:\.\d+)?\s*$/s);
+    if(tail && Number(tail[2])){ name = tail[1]; ep = Number(tail[2]); }
+    // '0134 - 작품 이름 134화'처럼 앞에 붙은 번호는 뺍니다. 뒤에 회차가 없으면(예: 후기) 이 번호를 회차로 씁니다.
+    const head = name.match(/^(\d+)\s+-\s+(?=\S)/);
+    if(head && (head[1][0] === '0' || Number(head[1]) === ep)){ name = name.slice(head[0].length); ep = ep || Number(head[1]) || null; }
+    return { name: name.replace(/\s+/g, ' ').trim().slice(0, 200), ep };
   }
 
   // 주소의 페이지 제목을 DB 서버가 대신 읽어 옵니다. 실패하면 빈 값이라 직접 넣으면 됩니다.
@@ -390,7 +395,8 @@
       if(!key){ showLock('이 휴대폰은 처음이에요. PIN을 한 번 넣으면 바로 저장돼요.'); return; }
       if(!shared.name || !shared.ep){
         const info = await lookup(shared.url);
-        shared.name = shared.name || info.name;
+        // 공유한 제목에서 회차를 못 찾았으면 이름도 부정확할 수 있어 페이지에서 읽은 이름을 먼저 씁니다.
+        shared.name = (shared.ep ? shared.name || info.name : info.name || shared.name);
         shared.ep = shared.ep || info.ep;
       }
       const s = serverOf(shared.url);
