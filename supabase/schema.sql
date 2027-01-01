@@ -15,6 +15,9 @@ create table if not exists private.wt_config (
   locked_until timestamptz
 );
 
+-- 002.blacktoon573.com의 002. 없으면 ''.
+alter table private.wt_config add column if not exists server_sub text not null default '' check (server_sub ~ '^[0-9]{0,5}$');
+
 create table if not exists private.wt_works (
   id         bigint generated always as identity primary key,
   title      text not null check (char_length(title) between 1 and 200),
@@ -95,6 +98,7 @@ language sql stable security definer set search_path = '' as $$
   select jsonb_build_object(
     'ok', true,
     'serverNum', (select server_num from private.wt_config where id = 1),
+    'serverSub', (select server_sub from private.wt_config where id = 1),
     'works', coalesce((
       select jsonb_agg(jsonb_build_object(
         'id', id, 'title', title, 'pattern', pattern, 'site', site,
@@ -108,13 +112,21 @@ language sql immutable set search_path = '' as $$
   select '{"ok": false, "reason": "session"}'::jsonb
 $$;
 
--- 같은 작품인지 비교할 값: 서버 번호와 마지막 칸(화 번호)을 뺀 주소. 002.처럼 도메인 앞에 붙은 번호도 뺍니다.
+-- 공유받은 주소의 번호가 더 새로우면 현재 번호를 바꿉니다. 서버 번호가 같으면 앞 번호가 큰 쪽이 새것입니다.
+create or replace function private.wt_raise_server(p_num int, p_sub text) returns void
+language sql security definer set search_path = '' as $$
+  update private.wt_config set server_num = p_num, server_sub = coalesce(p_sub, '')
+    where id = 1 and (p_num > server_num or (p_num = server_num
+      and coalesce(nullif(p_sub, '')::int, -1) > coalesce(nullif(server_sub, '')::int, -1)))
+$$;
+
+-- 같은 작품인지 비교할 값: 앞 번호, 서버 번호, 마지막 칸(화 번호)을 뺀 주소.
 create or replace function private.wt_work_key(p text) returns text
 language sql immutable set search_path = '' as $$
   select substring(
     regexp_replace(regexp_replace(p, '[?#].*$', ''),
       '^(https?://[^/:]*[a-z-])([0-9]{3,}|\{N\})(\.[a-z]+)(?=[/:]|$)', '\1{N}\3', 'i')
-    from '^https?://(?:www\.|m\.|[0-9]+\.)?([^/]+/.+/)[^/]*$')
+    from '^https?://(?:www\.|m\.|[0-9]{1,5}\.)?([^/]+/.+/)[^/]*$')
 $$;
 
 -- 제목 비교용: 띄어쓰기, 문장부호, 대소문자를 무시합니다.
@@ -184,11 +196,12 @@ begin
   return private.wt_state();
 end $$;
 
-create or replace function public.wt_set_server(p_token text, p_num int) returns jsonb
+drop function if exists public.wt_set_server(text, int);
+create or replace function public.wt_set_server(p_token text, p_num int, p_sub text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
-  update private.wt_config set server_num = p_num where id = 1;
+  update private.wt_config set server_num = p_num, server_sub = coalesce(p_sub, server_sub) where id = 1;
   return private.wt_state();
 end $$;
 
@@ -226,7 +239,8 @@ begin
 end $$;
 
 -- 현재 목록을 파일 내용으로 통째로 바꿉니다. 하나라도 잘못되면 전부 취소됩니다.
-create or replace function public.wt_import(p_token text, p_num int, p_works jsonb) returns jsonb
+drop function if exists public.wt_import(text, int, jsonb);
+create or replace function public.wt_import(p_token text, p_num int, p_works jsonb, p_sub text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
@@ -234,7 +248,7 @@ begin
   insert into private.wt_works (title, pattern, last_read)
     select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0)
     from jsonb_array_elements(p_works) with ordinality as e(w, n) order by n;
-  update private.wt_config set server_num = p_num where id = 1;
+  update private.wt_config set server_num = p_num, server_sub = coalesce(p_sub, server_sub) where id = 1;
   return private.wt_state();
 end $$;
 
@@ -284,7 +298,8 @@ end $$;
 -- 회차를 모르면 새 주소일 때만 이전 회차에 1을 더합니다.
 -- 등록되지 않은 작품은 제목(p_title)을 알 때 새로 등록합니다.
 drop function if exists public.wt_record(text, text, int, int);
-create or replace function public.wt_record(p_key text, p_pattern text, p_ep int default null, p_server int default null, p_title text default null) returns jsonb
+drop function if exists public.wt_record(text, text, int, int, text);
+create or replace function public.wt_record(p_key text, p_pattern text, p_ep int default null, p_server int default null, p_title text default null, p_sub text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
 declare
   w private.wt_works;
@@ -305,7 +320,7 @@ begin
     known := not exists (select 1 from private.wt_works)
       or exists (select 1 from private.wt_works where split_part(private.wt_work_key(pattern), '/', 1) = split_part(k, '/', 1));
     insert into private.wt_works (title, pattern, last_read) values (left(p_title, 200), p_pattern, coalesce(p_ep, 0));
-    update private.wt_config set server_num = p_server where id = 1 and known and p_server > server_num;
+    if known then perform private.wt_raise_server(p_server, p_sub); end if;
     return jsonb_build_object('ok', true, 'added', true, 'title', left(p_title, 200), 'ep', coalesce(p_ep, 0));
   end if;
 
@@ -313,7 +328,7 @@ begin
         = regexp_replace(regexp_replace(p_pattern, '[?#].*$', ''), '^.*/', '');
   ep := coalesce(p_ep, case when same or w.last_read = 0 then w.last_read else w.last_read + 1 end);
   update private.wt_works set last_read = ep, pattern = p_pattern, updated_at = now() where id = w.id;
-  update private.wt_config set server_num = p_server where id = 1 and p_server > server_num;
+  perform private.wt_raise_server(p_server, p_sub);
   return jsonb_build_object('ok', true, 'title', w.title, 'ep', ep,
     'guessed', p_ep is null and ep <> w.last_read);
 end $$;
