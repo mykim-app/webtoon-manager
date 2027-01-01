@@ -63,7 +63,7 @@
   .workActions .wide{flex-basis:100%}
   .workActions .danger{margin-left:auto}
 
-  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);max-width:90vw;
+  .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;
     background:#323232;color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;
     opacity:0;pointer-events:none;transition:opacity .2s;z-index:200}
   .toast.show{opacity:1}
@@ -208,9 +208,10 @@
     const res = await fetch(`${WT_CONFIG.url}/rest/v1/rpc/${name}`, {
       method: 'POST',
       headers: { apikey: WT_CONFIG.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify(args)
+      body: JSON.stringify(args),
+      signal: AbortSignal.timeout(15000)
     });
-    if(!res.ok) throw new Error('HTTP ' + res.status);
+    if(!res.ok) throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
     return res.json();
   }
 
@@ -223,10 +224,19 @@
   }
 
   // 로그인 이후의 모든 변경은 여기를 거칩니다. 성공하면 서버가 준 최신 목록으로 다시 그립니다.
+  let actSeq = 0, applied = 0, pending = 0;
   async function act(name, args, okMsg){
+    const used = token, seq = ++actSeq;
+    pending++;
     try{
-      const r = await rpc(name, { p_token: token, ...args });
+      const r = await rpc(name, { p_token: used, ...args });
+      if(token !== used) return false;  // 기다리는 사이에 잠갔습니다.
+      if(r.ok && seq < applied){        // 뒤에 보낸 요청의 더 새로운 목록이 이미 보이는 중입니다.
+        if(okMsg) toast(okMsg);
+        return true;
+      }
       if(r.ok){
+        applied = seq;
         state = r;
         render();
         if(okMsg) toast(okMsg);
@@ -235,9 +245,36 @@
       if(r.reason === 'session') showLock('접속 시간이 지났어요. PIN을 다시 넣어 주세요.');
       else toast(reasonText(r));
     }catch(e){
-      toast('저장 서버에 연결하지 못했어요. 변경은 저장되지 않았어요.');
+      if(token === used) toast(e.status >= 400 && e.status < 500 ? '저장 서버가 받지 않았어요. 넣은 내용을 확인해 주세요.'
+        : '저장 서버에서 답을 받지 못했어요. 저장됐는지 목록을 다시 열어 확인해 주세요.');
+    }finally{
+      pending--;
     }
     return false;
+  }
+
+  // 화면으로 돌아왔을 때 조용히 새로 읽습니다. 그사이 저장이나 입력을 시작했으면 버립니다.
+  const isEditing = () => openId !== null || document.activeElement.tagName === 'INPUT';
+  async function refresh(){
+    if(document.hidden || !token || !state || pending || isEditing()) return;
+    const used = token, seq = actSeq;
+    try{
+      const r = await rpc('wt_load', { p_token: used });
+      if(token !== used || seq !== actSeq) return;
+      if(!r.ok) showLock('접속 시간이 지났어요. PIN을 다시 넣어 주세요.');
+      else if(!isEditing()){ state = r; render(); }
+    }catch(e){}
+  }
+
+  // 저장 중에 버튼을 또 눌러도 한 번만 처리합니다.
+  function onSubmit(form, fn){
+    let busy = false;
+    form.addEventListener('submit', async e=>{
+      e.preventDefault();
+      if(busy) return;
+      busy = true;
+      try{ await fn(); }finally{ busy = false; }
+    });
   }
 
   // ---- 잠금 ----
@@ -317,8 +354,12 @@
     const live = state && !isNewer(s) ? withServer(url) : url;
     if(!lookups.has(live)) lookups.set(live, (async ()=>{
       try{
-        const r = await rpc('wt_lookup', { p_auth: token || localStorage.getItem(DEVICE_KEY), p_url: live });
-        if(r.ok) return parseTitle(new DOMParser().parseFromString(r.title, 'text/html').documentElement.textContent);
+        // 로그인이 만료됐어도 공유 저장용 키가 살아 있으면 읽을 수 있습니다.
+        for(const auth of [token, localStorage.getItem(DEVICE_KEY)].filter(Boolean)){
+          const r = await rpc('wt_lookup', { p_auth: auth, p_url: live });
+          if(r.ok) return parseTitle(new DOMParser().parseFromString(r.title, 'text/html').documentElement.textContent);
+          if(r.reason !== 'session') break;
+        }
       }catch(e){}
       lookups.delete(live);
       return { name: '', ep: null };
@@ -332,6 +373,7 @@
     $('shareScreen').hidden = false;
     $('shareForm').hidden = true;
     $('shareRetry').hidden = true;
+    $('shareList').hidden = false;
     $('shareTitle').textContent = title;
     $('shareMsg').textContent = msg;
   }
@@ -339,6 +381,7 @@
   async function saveShared(){
     if(!shared.url){ showShare('저장하지 못했어요', '공유한 내용에 주소가 없어요. 웹툰 화면에서 공유해 주세요.'); return; }
     showShare('저장하는 중…', '');
+    $('shareList').hidden = true;  // 저장이 끝나기 전에 목록으로 나가면 공유 내용이 사라집니다.
     try{
       if(token) await registerDevice();
       const key = localStorage.getItem(DEVICE_KEY);
@@ -363,7 +406,8 @@
         showShare(r.title, done + (!r.ep ? ' 회차를 넣어 주세요.'
           : r.guessed ? ' 화면에서 회차를 찾지 못해 이전 회차에 1을 더했어요.' : ''));
         $('shareEp').value = r.ep || '';
-        $('shareForm').hidden = false;      }else if(r.reason === 'device'){
+        $('shareForm').hidden = false;
+      }else if(r.reason === 'device'){
         localStorage.removeItem(DEVICE_KEY);
         showLock('PIN을 한 번 넣으면 바로 저장돼요.');
       }else{
@@ -381,7 +425,10 @@
     saveShared();
   });
   $('shareRetry').addEventListener('click', saveShared);
-  $('shareList').addEventListener('click', ()=>{ shared = null; addShared = false; openList(); });
+  $('shareList').addEventListener('click', ()=>{
+    if(!addShared) shared = null;  // 등록 칸에 채울 내용은 목록이 열릴 때까지 둡니다.
+    openList();
+  });
 
   async function login(){
     const pin = $('pin').value;
@@ -469,20 +516,21 @@
   // 아직 확인하지 않은 작품의 연재처를 DB 서버가 하나씩 검색해 표시합니다.
   const SITES = { naver: '네이버', kakao: '카카오' };
   let marking = false;
+  const markFailed = new Set();  // 이번 접속에서 확인하지 못한 작품. 다른 작품까지 막지 않게 건너뜁니다.
   async function markSites(){
     if(marking) return;
     marking = true;
-    let changed = false;
-    try{
-      for(let w; w = state && state.works.find(w=>w.site === null);){
-        const r = await rpc('wt_mark', { p_token: token, p_id: w.id });
-        if(!r.ok || r.site === null) break;
-        const now = state && state.works.find(x=>x.id === w.id && x.title === w.title);
-        if(now){ now.site = r.site; changed = changed || !!r.site; }
-      }
-    }catch(e){}
+    let changed = false, failed = 0;
+    for(let w; failed < 3 && (w = state && state.works.find(w=>w.site === null && !markFailed.has(w.id + w.title)));){
+      const r = await rpc('wt_mark', { p_token: token, p_id: w.id }).catch(()=>null);
+      if(r && r.reason === 'session') break;
+      if(!r || !r.ok || r.site === null){ markFailed.add(w.id + w.title); failed++; continue; }
+      failed = 0;
+      const now = state && state.works.find(x=>x.id === w.id && x.title === w.title);
+      if(now){ now.site = r.site; changed = changed || !!r.site; }
+    }
     marking = false;
-    if(changed && state && !openId) render();
+    if(changed && state && openId === null) render();
   }
 
   function render(){
@@ -506,6 +554,7 @@
       const addr = el('input', { maxLength: 900, placeholder: '바꿀 때만 붙여넣기' });
       addr.addEventListener('input', async ()=>{
         const url = addr.value.trim();
+        if(!typed) input.value = w.lastRead || '';
         const info = await lookup(url);
         if(info.ep && !typed && addr.value.trim() === url) input.value = info.ep;
       });
@@ -516,8 +565,7 @@
       actions.append(el('button', { type: 'button', className: 'btn danger', textContent: '삭제', onclick: ()=>{
         if(confirm(`'${w.title}'을(를) 삭제할까요? 본 회차 기록도 지워져요.`)) act('wt_delete_work', { p_id: w.id }, '삭제했어요.');
       }}));
-      actions.addEventListener('submit', async e=>{
-        e.preventDefault();
+      onSubmit(actions, async ()=>{
         const title = name.value.trim();
         const url = addr.value.trim();
         if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
@@ -554,12 +602,17 @@
     markSites();
   }
 
-  $('serverForm').addEventListener('submit', e=>{
-    e.preventDefault();
-    act('wt_set_server', { p_num: Number($('serverNum').value), p_sub: $('serverSub').value.trim() }, '서버 번호를 저장했어요.');
+  onSubmit($('serverForm'), async ()=>{
+    await act('wt_set_server', { p_num: Number($('serverNum').value), p_sub: $('serverSub').value.trim() }, '서버 번호를 저장했어요.');
   });
 
-  // 주소를 넣으면 비어 있는 제목과 회차를 채웁니다.
+  // 주소를 넣으면 비어 있는 제목과 회차를 채웁니다. 주소를 바꾸면 앞서 자동으로 채운 값은 비웁니다.
+  let auto = { name: '', ep: '' };
+  function clearAuto(){
+    if(auto.name && $('title').value === auto.name) $('title').value = '';
+    if(auto.ep && $('newEp').value === auto.ep) $('newEp').value = '';
+    auto = { name: '', ep: '' };
+  }
   const ADD_HINT = $('addHint').textContent;
   async function fillAdd(){
     const url = $('pattern').value.trim();
@@ -567,16 +620,15 @@
     $('addHint').textContent = '제목과 회차를 가져오는 중…';
     const info = await lookup(url);
     if($('pattern').value.trim() !== url) return;
-    if(!$('title').value.trim()) $('title').value = info.name;
-    if(!$('newEp').value) $('newEp').value = info.ep || '';
+    if(!$('title').value.trim()) $('title').value = auto.name = info.name;
+    if(!$('newEp').value) $('newEp').value = auto.ep = String(info.ep || '');
     $('addHint').textContent = info.name ? '가져왔어요. 맞는지 보고 등록을 눌러 주세요.' : '제목을 가져오지 못했어요. 직접 넣어 주세요.';
   }
-  $('pattern').addEventListener('input', fillAdd);
+  $('pattern').addEventListener('input', ()=>{ clearAuto(); fillAdd(); });
   $('addForm').addEventListener('reset', ()=>{ $('addHint').textContent = ADD_HINT; });
 
-  $('addForm').addEventListener('submit', async e=>{
-    e.preventDefault();
-    if(!$('title').value.trim()) await fillAdd();
+  onSubmit($('addForm'), async ()=>{
+    if(!$('title').value.trim() || !$('newEp').value) await fillAdd();
     const title = $('title').value.trim();
     if(!title){ toast('작품 제목을 넣어 주세요.'); return; }
     const pattern = await readAddress($('pattern').value.trim());
@@ -588,7 +640,7 @@
 
   // ---- 백업 / PIN 변경 ----
   $('exportBtn').addEventListener('click', ()=>{
-    const data = { serverNum: state.serverNum, serverSub: state.serverSub, works: state.works.map(({ title, pattern, lastRead })=>({ title, pattern, lastRead })) };
+    const data = { serverNum: state.serverNum, serverSub: state.serverSub, works: state.works.map(({ title, pattern, lastRead, site, updatedAt })=>({ title, pattern, lastRead, site, updatedAt })) };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     el('a', { href: url, download: 'webtoon-manager-data.json' }).click();
     setTimeout(()=>URL.revokeObjectURL(url), 1000);
@@ -605,8 +657,10 @@
       sub = /^\d{0,5}$/.test(data.serverSub) ? data.serverSub : null;  // 예전 백업에는 없어서 지금 값을 그대로 둡니다.
       works = data.works.map(w=>({
         title: String(w.title).trim(),
-        pattern: String(w.pattern).trim(),
-        lastRead: parseInt(w.lastRead, 10) || 0
+        pattern: toPattern(String(w.pattern).trim()),
+        lastRead: Math.min(Math.max(parseInt(w.lastRead, 10) || 0, 0), 2147483646),
+        site: ['', 'naver', 'kakao'].includes(w.site) ? w.site : null,
+        updatedAt: w.updatedAt && !isNaN(new Date(w.updatedAt)) ? w.updatedAt : null
       }));
     }catch(e){
       toast('백업 파일 형식이 맞지 않아요.');
@@ -616,12 +670,13 @@
     }
     const bad = works.find(w=>!w.title || !/^https?:\/\//i.test(w.pattern));
     if(bad){ toast(`'${bad.title}'의 주소가 http:// 또는 https://로 시작하지 않아요.`); return; }
+    const long = works.find(w=>w.title.length > 200 || w.pattern.length > 1000);
+    if(long){ toast(`'${long.title.slice(0, 30)}'의 제목이나 주소가 너무 길어요.`); return; }
     if(!confirm(`현재 작품 ${state.works.length}개를 지우고 파일의 ${works.length}개로 바꿀까요?`)) return;
     act('wt_import', { p_num: num, p_sub: sub, p_works: works }, `${works.length}개 작품을 가져왔어요.`);
   });
 
-  $('pinForm').addEventListener('submit', async e=>{
-    e.preventDefault();
+  onSubmit($('pinForm'), async ()=>{
     if(await act('wt_change_pin', { p_old: $('oldPin').value, p_new: $('newPin').value }, 'PIN을 바꿨어요.')){
       localStorage.removeItem(DEVICE_KEY);
       registerDevice().catch(()=>{});
@@ -631,7 +686,7 @@
 
   // 다른 기기에서 바꾼 내용을 화면으로 돌아올 때 반영합니다.
   document.addEventListener('visibilitychange', ()=>{
-    if(!document.hidden && token && state && !openId && document.activeElement.tagName !== 'INPUT') act('wt_load', {});
+    refresh();
   });
 
   // ---- 홈 화면 설치 (Android Chrome) ----

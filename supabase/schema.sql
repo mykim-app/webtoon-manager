@@ -224,7 +224,9 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   update private.wt_works set last_read = p_ep, pattern = coalesce(p_pattern, pattern),
-      title = coalesce(p_title, title), site = case when p_title <> title then null else site end,
+      title = coalesce(p_title, title),
+      -- 띄어쓰기나 문장부호만 고쳤으면 연재처 마크를 그대로 둡니다.
+      site = case when private.wt_title_key(p_title) <> private.wt_title_key(title) then null else site end,
       updated_at = case when p_ep > last_read or p_pattern <> pattern then now() else updated_at end
     where id = p_id;
   return private.wt_state();
@@ -245,8 +247,10 @@ language plpgsql security definer set search_path = '' as $$
 begin
   if not private.wt_session_ok(p_token) then return private.wt_no_session(); end if;
   delete from private.wt_works where true;
-  insert into private.wt_works (title, pattern, last_read)
-    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0)
+  -- site와 updatedAt은 예전 백업에는 없습니다.
+  insert into private.wt_works (title, pattern, last_read, site, updated_at)
+    select w->>'title', w->>'pattern', coalesce((w->>'lastRead')::int, 0), w->>'site',
+      coalesce((w->>'updatedAt')::timestamptz, now())
     from jsonb_array_elements(p_works) with ordinality as e(w, n) order by n;
   update private.wt_config set server_num = p_num, server_sub = coalesce(p_sub, server_sub) where id = 1;
   return private.wt_state();
@@ -294,6 +298,7 @@ begin
   update private.wt_works set site = s where id = p_id and title = t;
   return jsonb_build_object('ok', true, 'site', s);
 end $$;
+
 -- 공유받은 주소로 등록된 작품을 찾아 마지막으로 본 화를 바꿉니다.
 -- 회차를 모르면 새 주소일 때만 이전 회차에 1을 더합니다.
 -- 등록되지 않은 작품은 제목(p_title)을 알 때 새로 등록합니다.
@@ -307,12 +312,16 @@ declare
   ep int;
   k text := private.wt_work_key(p_pattern);
   known boolean;
+  -- 주소에 작품 번호가 없는 사이트는 주소만으로 작품을 구분할 수 없어 제목까지 같아야 같은 작품입니다.
+  numbered boolean := coalesce(k ~ '/.*[0-9]', false);
+  cut text := case when numbered then '[?#].*$' else '#.*$' end;
 begin
   if not exists (select 1 from private.wt_devices where key_hash = private.wt_token_hash(p_key)) then
     return '{"ok": false, "reason": "device"}'::jsonb;
   end if;
   select * into w from private.wt_works
     where private.wt_work_key(pattern) = k
+      and (numbered or private.wt_title_key(title) = private.wt_title_key(p_title))
     order by updated_at desc limit 1 for update;
   if not found then
     if k is null or coalesce(p_title, '') = '' then return '{"ok": false, "reason": "unregistered"}'::jsonb; end if;
@@ -324,8 +333,8 @@ begin
     return jsonb_build_object('ok', true, 'added', true, 'title', left(p_title, 200), 'ep', coalesce(p_ep, 0));
   end if;
 
-  same := regexp_replace(regexp_replace(w.pattern, '[?#].*$', ''), '^.*/', '')
-        = regexp_replace(regexp_replace(p_pattern, '[?#].*$', ''), '^.*/', '');
+  same := regexp_replace(regexp_replace(w.pattern, cut, ''), '^.*/', '')
+        = regexp_replace(regexp_replace(p_pattern, cut, ''), '^.*/', '');
   ep := coalesce(p_ep, case when same or w.last_read = 0 then w.last_read else w.last_read + 1 end);
   update private.wt_works set last_read = ep, pattern = p_pattern, updated_at = now() where id = w.id;
   perform private.wt_raise_server(p_server, p_sub);
